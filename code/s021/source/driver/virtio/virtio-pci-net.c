@@ -114,6 +114,9 @@ int virtio_pci_net_init(u32 base)
     status |= VIRTIO_STAT_DRIVER_OK;
     virtio_pci_set_status(status);
 
+    // read net configs
+    virtio_pci_net_cfg();
+
     //virtio_net_cfg();
     aplic_enable(APLIC_PCIE0_IRQ);
     return 0;

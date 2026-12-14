@@ -112,5 +112,6 @@ int virtio_pci_negotiate_driver_features(u64 features);
 u32 virtio_pci_get_config(int offset, int size);
 int virtio_pci_setup_queue(struct vring *vr);
 void virtio_pci_print_common_cfg(void);
+void virtio_pci_net_cfg(void);
 
 #endif /* VIRTIO_PCI_H_ */

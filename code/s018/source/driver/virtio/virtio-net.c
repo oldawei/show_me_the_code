@@ -127,7 +127,7 @@ void virtio_net_cfg(void)
     u32 pt[(sizeof(struct virtio_net_config) + 3)/4] = { 0 };
     struct virtio_net_config *cfg = (struct virtio_net_config *)pt;
 
-    for (int i = 0; i < sizeof(cfg)/4; ++i) {
+    for (int i = 0; i < sizeof(pt)/4; ++i) {
         pt[i] = virtio_mmio_read_reg(VIRTIO_MMIO_CONFIG + 4*i);
     }
 

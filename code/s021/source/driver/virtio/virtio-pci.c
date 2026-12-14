@@ -391,3 +391,25 @@ int virtio_pci_setup_queue(struct vring *vr)
 
 	return 0;
 }
+
+#include "virtio-net.h"
+void virtio_pci_net_cfg(void)
+{
+    u32 pt[(sizeof(struct virtio_net_config) + 3)/4] = { 0 };
+    struct virtio_net_config *cfg = (struct virtio_net_config *)pt;
+
+    for (int i = 0; i < sizeof(pt)/4; ++i) {
+        pt[i] = virtio_pci_get_config(4*i, 4);
+    }
+
+    printf("mac: %02x:%02x:%02x:%02x:%02x:%02x\n", cfg->mac[0], cfg->mac[1], cfg->mac[2],
+            cfg->mac[3], cfg->mac[4], cfg->mac[5]);
+    printf("status: %d\n", cfg->status);
+    printf("max_virtqueue_pairs: %d\n", cfg->max_virtqueue_pairs);
+    printf("mtu: %d\n", cfg->mtu);
+    printf("speed: %d\n", cfg->speed);
+    printf("duplex: %d\n", cfg->duplex);
+    printf("rss_max_key_size: %d\n", cfg->rss_max_key_size);
+    printf("rss_max_indirection_table_length: %d\n", cfg->rss_max_indirection_table_length);
+    printf("supported_hash_types: %d\n", cfg->supported_hash_types);
+}
