@@ -88,6 +88,20 @@ qemu: ${BIN_NAME}.elf $(BUILD_DIR)/flash.img $(BUILD_DIR)/blk.img
   		-mon chardev=con,mode=readline -bios ${BIN_NAME}.bin \
   		-drive if=pflash,file=$(BUILD_DIR)/flash.img,format=raw,index=1
 
+# virtio-mmio run case: rng / blk / net are attached to the virtio-mmio
+# transports (0x10001000, 0x10002000, 0x10003000) instead of PCI.
+qemu-mmio: ${BIN_NAME}.elf $(BUILD_DIR)/blk.img
+	qemu-system-riscv32 -nographic -machine virt,aclint=on,aia=aplic-imsic -smp 1 \
+		-chardev stdio,id=con,mux=on -serial chardev:con \
+		-global virtio-mmio.force-legacy=false \
+		-device virtio-rng-device,bus=virtio-mmio-bus.0 \
+		-drive file=$(BUILD_DIR)/blk.img,if=none,format=raw,id=x0 \
+		-device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.1 \
+		-netdev tap,id=net0,ifname=tap0 \
+		-object filter-dump,id=net0,netdev=net0,file=$(BUILD_DIR)/packets.pcap \
+		-device virtio-net-device,netdev=net0,mac=02:ca:fe:f0:0d:01,bus=virtio-mmio-bus.2 \
+		-mon chardev=con,mode=readline -bios ${BIN_NAME}.bin
+
 ${BIN_NAME}.elf: $(OBJS) qemu.lds Makefile
 	@echo link $@
 	@$(CC) $(LDFLAGS) $(OBJS) -o $@

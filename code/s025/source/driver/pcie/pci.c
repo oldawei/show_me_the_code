@@ -114,7 +114,7 @@ u32 pci_device_probe(u16 vendor_id, u16 device_id)
     return ret;
 }
 
-void pci_set_msix(struct pci_msix *msix, u32 pci_base, u32 pos, trap_handler_fn *msix_isr)
+void pci_set_msix(struct pci_msix *msix, u32 pci_base, u32 pos, trap_handler_fn *msix_isr, int isr_cnt)
 {
     struct pci_msix_cap cap;
     // enable msi-x
@@ -168,7 +168,7 @@ void pci_set_msix(struct pci_msix *msix, u32 pci_base, u32 pos, trap_handler_fn 
         tbl->ctrl = 0;
         ++tbl;
 
-        if (msix_isr[i]) {
+        if (i < isr_cnt && msix_isr[i]) {
             set_msix_handler(msix_isr[i], irq);
             aplic_enable(irq);
         }

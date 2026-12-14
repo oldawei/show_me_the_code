@@ -74,7 +74,7 @@ static void *get_cfg_addr(u32 pci_base, struct virtio_pci_cap *cap)
     return (void *)((pci_config_read32(reg) & 0xFFFFFFF0) + cap->offset);
 }
 
-int virtio_pci_read_caps(virtio_pci_hw_t *hw, u32 pci_base, trap_handler_fn *msix_isr)
+int virtio_pci_read_caps(virtio_pci_hw_t *hw, u32 pci_base, trap_handler_fn *msix_isr, int isr_cnt)
 {
     struct virtio_pci_cap cap;
     u32 pos = 0;
@@ -91,7 +91,7 @@ int virtio_pci_read_caps(virtio_pci_hw_t *hw, u32 pci_base, trap_handler_fn *msi
 
         if (cap.cap_vndr == PCI_CAP_ID_MSIX) {
             // enable msi-x
-            pci_set_msix(&hw->msix, pci_base, pos, msix_isr);
+            pci_set_msix(&hw->msix, pci_base, pos, msix_isr, isr_cnt);
             // read cap again
             pci_config_read(&cap, sizeof(cap), pos);
 
@@ -220,8 +220,11 @@ void virtio_pci_set_queue_addr(virtio_pci_hw_t *hw, int qid, struct vring *vr)
     dsb();
 
     PCI_REG32(&cfg->queue_desc_lo) = (u32)vr->desc;
+    PCI_REG32(&cfg->queue_desc_hi) = 0;
     PCI_REG32(&cfg->queue_avail_lo) = (u32)vr->avail;
+    PCI_REG32(&cfg->queue_avail_hi) = 0;
     PCI_REG32(&cfg->queue_used_lo) = (u32)vr->used;
+    PCI_REG32(&cfg->queue_used_hi) = 0;
 }
 
 u32 virtio_pci_get_queue_notify_off(virtio_pci_hw_t *hw, int qid)
@@ -410,8 +413,11 @@ int virtio_pci_setup_queue(virtio_pci_hw_t *hw, struct vring *vr)
 
     PCI_REG32(&cfg->queue_select) = vr->qid;
     PCI_REG32(&cfg->queue_desc_lo) = desc_addr;
+    PCI_REG32(&cfg->queue_desc_hi) = 0;
     PCI_REG32(&cfg->queue_avail_lo) = avail_addr;
+    PCI_REG32(&cfg->queue_avail_hi) = 0;
     PCI_REG32(&cfg->queue_used_lo) = used_addr;
+    PCI_REG32(&cfg->queue_used_hi) = 0;
 
     notify_off = PCI_REG16(&cfg->queue_notify_off);
     vr->notify_addr = (void *)((u8 *)hw->notify_cfg +

@@ -32,12 +32,15 @@ int virtio_rng_init(u32 base)
     status |= VIRTIO_STAT_DRIVER;
     virtio_mmio_set_status(status);
 
-    // get features
-    u64 features = virtio_mmio_get_host_features();
-    printf("device features: 0x%016llx\n", features);
-    // negotiate features
-    features &= ~(1 << VIRTIO_F_EVENT_IDX);
-    features &= ~(1 << VIRTIO_F_INDIRECT_DESC);
+    // negotiate features: only accept what this driver actually implements.
+    u64 device_features = virtio_mmio_get_host_features();
+    printf("device features: 0x%016llx\n", device_features);
+    u64 features = (1ULL << VIRTIO_F_VERSION_1);
+    features &= device_features;
+    if (!(features & (1ULL << VIRTIO_F_VERSION_1))) {
+        printf("virtio rng: VIRTIO_F_VERSION_1 not supported\n");
+        return -6;
+    }
     printf("driver features: 0x%016llx\n", features);
     virtio_mmio_set_guest_features(features);
 
@@ -72,7 +75,7 @@ int virtio_rng_init(u32 base)
         return -5;
     }
     printf("queue_0 max size: %d\n", max);
-    gs_virtio_rng.qsize = max;
+    gs_virtio_rng.qsize = qsize;
 
     int r = virtio_vring_init(&gs_virtio_rng.vr, gs_rng_buf, sizeof(gs_rng_buf), qsize, qnum);
     if (r) {
@@ -118,12 +121,17 @@ int virtio_rng_read(u8 *buf, int len)
     //enable_irq();
     volatile u16 *pt_used_idx = &rng->used_idx;
     volatile u16 *pt_idx = &rng->vr.used->idx;
-    // wait cmd done
-    while (*pt_used_idx == *pt_idx)
-        ;
+    // wait cmd done, with timeout to avoid hanging forever
+    u32 start = rdtime();
+    while (*pt_used_idx == *pt_idx) {
+        if (rdtime() - start > VIRTIO_TIMEOUT_TICKS) {
+            printf("virtio_rng_read: timeout\n");
+            return -1;
+        }
+    }
     //printf("virtio_rng_read done, b: %p\n", buf);
 
-    int rlen = rng->vr.used->ring[rng->used_idx % RNG_QSIZE].len;
+    int rlen = rng->vr.used->ring[rng->used_idx % rng->vr.size].len;
     rng->used_idx += 1;
     return rlen;
 }

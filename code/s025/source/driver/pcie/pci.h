@@ -48,7 +48,7 @@ void pci_config_write16(u32 offset, u16 val);
 void pci_config_write32(u32 offset, u32 val);
 void pci_config_read(void *buf, u32 len, u32 offset);
 u32 pci_device_probe(u16 vendor_id, u16 device_id);
-void pci_set_msix(struct pci_msix *msix, u32 pci_base, u32 pos, trap_handler_fn *msix_isr);
+void pci_set_msix(struct pci_msix *msix, u32 pci_base, u32 pos, trap_handler_fn *msix_isr, int isr_cnt);
 u32 pci_alloc_irq_number(void);
 u32 pci_alloc_mmio(u32 sz);
 #endif /* PCI_H_ */

@@ -86,11 +86,14 @@ void handle_external_trap(int mode)
 		virtio_net_intr();
 	} else if (irq == APLIC_PCIE0_IRQ) {
 		virtio_pci_net_intr(irq);
-	} else if (irq >= APLIC_MSIX0_IRQ) {
-		trap_handler_fn handler = gs_msix_isr[irq-APLIC_MSIX0_IRQ];
-		if (handler) handler(irq);
 	} else if (irq == APLIC_IPI0_IRQ) {
 		 printf("ipi: %d\n", irq);
+	} else if (irq >= APLIC_MSIX0_IRQ) {
+		int idx = irq - APLIC_MSIX0_IRQ;
+		if (idx >= 0 && idx < (int)(sizeof(gs_msix_isr) / sizeof(gs_msix_isr[0]))) {
+			trap_handler_fn handler = gs_msix_isr[idx];
+			if (handler) handler(irq);
+		}
 	} else {
 		printf("unknow external isr: %d\n", irq);
 	}

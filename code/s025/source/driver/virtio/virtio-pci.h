@@ -94,7 +94,7 @@ enum virtio_msix_status {
 	VIRTIO_MSIX_ENABLED = 2
 };
 
-int virtio_pci_read_caps(virtio_pci_hw_t *hw, u32 pci_base, trap_handler_fn *msix_isr);
+int virtio_pci_read_caps(virtio_pci_hw_t *hw, u32 pci_base, trap_handler_fn *msix_isr, int isr_cnt);
 u64 virtio_pci_get_device_features(virtio_pci_hw_t *hw);
 u64 virtio_pci_get_driver_features(virtio_pci_hw_t *hw);
 void virtio_pci_set_driver_features(virtio_pci_hw_t *hw, u64 features);

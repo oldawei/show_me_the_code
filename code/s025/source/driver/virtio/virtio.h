@@ -24,4 +24,7 @@
 #define VIRTIO_F_NOTIF_CONFIG_DATA  (39)
 #define VIRTIO_F_RING_RESET	        (40)
 
+/* Busy-wait timeout for command completion (1 second @ D_CLOCK_RATE) */
+#define VIRTIO_TIMEOUT_TICKS        (D_CLOCK_RATE)
+
 #endif /* VIRTIO_H_ */

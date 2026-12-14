@@ -39,14 +39,19 @@ int virtio_net_init(u32 base)
     status |= VIRTIO_STAT_DRIVER;
     virtio_mmio_set_status(status);
 
-    // negotiate features
-    u64 features = virtio_mmio_get_host_features();
-    printf("device features: 0x%016llx\n", features);
-    features = VIRTIO_NET_F_MTU |
-               VIRTIO_NET_F_MAC |
-               VIRTIO_NET_F_STATUS |
-               VIRTIO_F_VERSION_1 |
-               VIRTIO_F_RING_RESET;
+    // negotiate features: build a driver-supported mask (bit indices!) and
+    // only accept bits the device actually offers.
+    u64 device_features = virtio_mmio_get_host_features();
+    printf("device features: 0x%016llx\n", device_features);
+    u64 features = (1ULL << VIRTIO_NET_F_MTU) |
+                   (1ULL << VIRTIO_NET_F_MAC) |
+                   (1ULL << VIRTIO_NET_F_STATUS) |
+                   (1ULL << VIRTIO_F_VERSION_1);
+    features &= device_features;
+    if (!(features & (1ULL << VIRTIO_F_VERSION_1))) {
+        printf("virtio net: VIRTIO_F_VERSION_1 not supported\n");
+        return -6;
+    }
     printf("driver features: 0x%016llx\n", features);
     virtio_mmio_set_guest_features(features);
 
@@ -81,7 +86,7 @@ int virtio_net_init(u32 base)
         return -5;
     }
     printf("queue_0 max size: %d\n", max);
-    gs_virtio_net.qsize = max;
+    gs_virtio_net.qsize = qsize;
 
     int r = virtio_vring_init(&gs_virtio_net.rx_vr, gs_net_rbuf, sizeof(gs_net_rbuf), qsize, qnum);
     if (r) {
@@ -111,11 +116,13 @@ int virtio_net_init(u32 base)
     // queue is ready.
     virtio_mmio_set_queue_ready(qnum);
     virtio_mmio_set_queue_ready(qnum + 1);
-    virtio_mmio_set_notify(qnum); // rx queue
 
     // tell device we're completely ready.
     status |= VIRTIO_STAT_DRIVER_OK;
     virtio_mmio_set_status(status);
+
+    // notify only after DRIVER_OK
+    virtio_mmio_set_notify(qnum); // rx queue
 
     virtio_net_cfg(base + VIRTIO_MMIO_CONFIG);
     aplic_enable(APLIC_VIRTIO2_IRQ);
@@ -124,7 +131,7 @@ int virtio_net_init(u32 base)
 
 void virtio_net_cfg(u32 cfg_addr)
 {
-    struct virtio_net_config *cfg = (struct virtio_net_config *)cfg_addr;
+    volatile struct virtio_net_config *cfg = (volatile struct virtio_net_config *)cfg_addr;
 
     printf("mac: %02x:%02x:%02x:%02x:%02x:%02x\n", cfg->mac[0], cfg->mac[1], cfg->mac[2],
             cfg->mac[3], cfg->mac[4], cfg->mac[5]);
@@ -144,8 +151,8 @@ int virtio_net_tx(u8 *buf, int buf_len)
     int qnum = 1;
     struct virtio_net *net = &gs_virtio_net;
 
-    idx[0] = net->tx_avail_idx++ % NET_QSIZE;
-    idx[1] = net->tx_avail_idx++ % NET_QSIZE;
+    idx[0] = net->tx_avail_idx++ % net->tx_vr.size;
+    idx[1] = net->tx_avail_idx++ % net->tx_vr.size;
 
     printf("tx idx: %d, %d\n", idx[0], idx[1]);
     //printf("buf: %p, len: %d\n", buf, len);
@@ -162,7 +169,7 @@ int virtio_net_tx(u8 *buf, int buf_len)
     virtio_vring_fill_desc(net->tx_vr.desc + idx[1], (u32)buf, buf_len,
             0, 0);
 
-    virtio_vring_add_avail(net->tx_vr.avail, idx[0], NET_QSIZE);
+    virtio_vring_add_avail(net->tx_vr.avail, idx[0], net->tx_vr.size);
     virtio_mmio_set_notify(qnum);
 
     //disable_irq();
@@ -170,12 +177,17 @@ int virtio_net_tx(u8 *buf, int buf_len)
     //enable_irq();
     volatile u16 *pt_used_idx = &net->tx_used_idx;
     volatile u16 *pt_idx = &net->tx_vr.used->idx;
-    // wait cmd done
-    while (*pt_used_idx == *pt_idx)
-        ;
+    // wait cmd done, with timeout to avoid hanging forever
+    u32 start = rdtime();
+    while (*pt_used_idx == *pt_idx) {
+        if (rdtime() - start > VIRTIO_TIMEOUT_TICKS) {
+            printf("virtio_net_tx: timeout\n");
+            return -1;
+        }
+    }
     //printf("virtio_rng_read done, b: %p\n", buf);
 
-    int rlen = net->tx_vr.used->ring[net->tx_used_idx % NET_QSIZE].len;
+    int rlen = net->tx_vr.used->ring[net->tx_used_idx % net->tx_vr.size].len;
     net->tx_used_idx += 1;
     return rlen;
 }
@@ -198,21 +210,27 @@ int virtio_net_rx(u8 *buf)
     }
 
     //printf("virtio_rng_read done, b: %p\n", buf);
-    int nn = net->rx_used_idx % NET_QSIZE;
+    int nn = net->rx_used_idx % net->rx_vr.size;
     net->rx_used_idx += 1;
     printf("rx idx: %d\n", nn);
 
     int idx = net->rx_vr.used->ring[nn].id;
-    int rlen = net->rx_vr.used->ring[nn].len - 10;
+    int rlen = (int)net->rx_vr.used->ring[nn].len - (int)sizeof(struct virtio_net_txhdr);
+    if (rlen < 0) {
+        rlen = 0;
+    }
+    if (rlen > VIRTIO_NET_PKT_LEN) {
+        rlen = VIRTIO_NET_PKT_LEN;
+    }
     printf("rlen: %d\n", rlen);
     memcpy(buf, net->rx_pkt[idx].pkt, rlen);
 
-    for (int i = 0; i < 32; ++i) {
+    for (int i = 0; i < rlen; ++i) {
         printf("%02x%s", buf[i], ((i + 1) % 16 == 0) ? "\n" : " ");
     }
     printf("\n");
 
-    virtio_vring_add_avail(net->rx_vr.avail, idx, NET_QSIZE);
+    virtio_vring_add_avail(net->rx_vr.avail, idx, net->rx_vr.size);
     virtio_mmio_set_notify(qnum);
 
     return rlen;

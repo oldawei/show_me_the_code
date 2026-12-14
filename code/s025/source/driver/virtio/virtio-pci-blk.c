@@ -21,7 +21,12 @@ int virtio_pci_blk_init(void)
 {
     u32 pci_base = pci_device_probe(0x1af4, 0x1001);
 	if (pci_base) {
-		virtio_pci_read_caps(&gs_virtio_blk_hw, pci_base, gs_blk_msix_handler);
+		int rc = virtio_pci_read_caps(&gs_virtio_blk_hw, pci_base, gs_blk_msix_handler,
+                sizeof(gs_blk_msix_handler) / sizeof(gs_blk_msix_handler[0]));
+		if (rc) {
+			printf("virtio-blk-pci: read caps failed: %d\n", rc);
+			return rc;
+		}
 		virtio_pci_print_common_cfg(&gs_virtio_blk_hw);
 	} else {
         printf("virtion-blk-pci device not found!\n");
@@ -40,17 +45,15 @@ int virtio_pci_blk_init(void)
     status |= VIRTIO_STAT_DRIVER;
     virtio_pci_set_status(&gs_virtio_blk_hw, status);
 
-    // negotiate features
-    u64 features = virtio_pci_get_device_features(&gs_virtio_blk_hw);
-    printf("device features: 0x%016llx\n", features);
-    features &= ~(1 << VIRTIO_BLK_F_RO);
-    features &= ~(1 << VIRTIO_BLK_F_SCSI);
-    features &= ~(1 << VIRTIO_BLK_F_FLUSH);
-    features &= ~(1 << VIRTIO_BLK_F_CONFIG_WCE);
-    features &= ~(1 << VIRTIO_BLK_F_MQ);
-    features &= ~(1 << VIRTIO_F_ANY_LAYOUT);
-    features &= ~(1 << VIRTIO_F_EVENT_IDX);
-    features &= ~(1 << VIRTIO_F_INDIRECT_DESC);
+    // negotiate features: only accept what this driver actually implements.
+    u64 device_features = virtio_pci_get_device_features(&gs_virtio_blk_hw);
+    printf("device features: 0x%016llx\n", device_features);
+    u64 features = (1ULL << VIRTIO_F_VERSION_1);
+    features &= device_features;
+    if (!(features & (1ULL << VIRTIO_F_VERSION_1))) {
+        printf("virtio blk: VIRTIO_F_VERSION_1 not supported\n");
+        return -6;
+    }
     printf("driver features: 0x%016llx\n", features);
     virtio_pci_set_driver_features(&gs_virtio_blk_hw, features);
 
@@ -85,7 +88,7 @@ int virtio_pci_blk_init(void)
         printf("virtio disk max queue too short");
         return -5;
     }
-    gs_virtio_blk.qsize = max;
+    gs_virtio_blk.qsize = qsize;
 
     int r = virtio_vring_init(&gs_virtio_blk.vr, gs_blk_buf, sizeof(gs_blk_buf), qsize, qnum);
     if (r) {
@@ -115,7 +118,7 @@ int virtio_pci_blk_init(void)
 
 void virtio_pci_blk_cfg(void)
 {
-    struct virtio_blk_cfg *cfg = (struct virtio_blk_cfg *)gs_virtio_blk_hw.device_cfg;
+    volatile struct virtio_blk_cfg *cfg = (volatile struct virtio_blk_cfg *)gs_virtio_blk_hw.device_cfg;
 
     gs_virtio_blk.capacity = cfg->capacity;
     printf("capacity: %lld\n", cfg->capacity);
@@ -131,12 +134,14 @@ void virtio_pci_blk_rw(struct blk_buf *b)
 {
     int idx[3];
     int qnum = 0;
-    u64 sector = b->addr / SECTOR_SZIE;
     struct virtio_blk *blk = &gs_virtio_blk;
-    u64 sector_end = (b->addr + b->data_len) / SECTOR_SZIE;
+    u64 sector = (u64)b->addr / SECTOR_SZIE;
+    u64 sector_end = ((u64)b->addr + b->data_len) / SECTOR_SZIE;
 
-    if (sector_end > blk->capacity) {
-        printf("virtio_blk_rw: invalid data length!\n");
+    // reject unaligned / empty requests and out-of-range accesses
+    if ((b->addr % SECTOR_SZIE) || (b->data_len == 0) ||
+        (b->data_len % SECTOR_SZIE) || (sector_end > blk->capacity)) {
+        printf("virtio_blk_rw: invalid addr/len!\n");
         return;
     }
 
@@ -173,9 +178,14 @@ void virtio_pci_blk_rw(struct blk_buf *b)
     //printf("virtio_blk_rw waiting, b: %p ...\n", b);
     //enable_irq();
     volatile u16 *pflag = &b->flag;
-    // wait cmd done
-    while (*pflag == 1)
-        ;
+    // wait cmd done, with timeout to avoid hanging forever
+    u32 start = rdtime();
+    while (*pflag == 1) {
+        if (rdtime() - start > VIRTIO_TIMEOUT_TICKS) {
+            printf("virtio_pci_blk_rw: timeout\n");
+            break;
+        }
+    }
     blk->info[idx[0]] = NULL;
     //printf("virtio_blk_rw done, b->flag: %d\n", b->flag);
 }
@@ -193,7 +203,7 @@ int virtio_pci_blk_intr(int irq)
 
     dsb();
     while (blk->used_idx != blk->vr.used->idx) {
-        int id = blk->vr.used->ring[blk->used_idx % BLK_QSIZE].id;
+        int id = blk->vr.used->ring[blk->used_idx % blk->vr.size].id;
         //printf("virtio_blk_intr id: %d, status: 0x%02x\n", id, blk->status[id]);
         if (blk->status[id] != 0) {
             printf("virtio_pci_blk_intr status: %d\n", blk->status[id]);

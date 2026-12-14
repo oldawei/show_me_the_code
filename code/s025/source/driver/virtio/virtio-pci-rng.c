@@ -20,7 +20,12 @@ int virtio_pci_rng_init(void)
 {
     u32 pci_base = pci_device_probe(0x1af4, 0x1005);
 	if (pci_base) {
-		virtio_pci_read_caps(&gs_virtio_rng_hw, pci_base, gs_rng_msix_handler);
+		int rc = virtio_pci_read_caps(&gs_virtio_rng_hw, pci_base, gs_rng_msix_handler,
+                sizeof(gs_rng_msix_handler) / sizeof(gs_rng_msix_handler[0]));
+		if (rc) {
+			printf("virtio-rng-pci: read caps failed: %d\n", rc);
+			return rc;
+		}
 		virtio_pci_print_common_cfg(&gs_virtio_rng_hw);
 	} else {
         printf("virtion-rng-pci device not found!\n");
@@ -39,12 +44,15 @@ int virtio_pci_rng_init(void)
     status |= VIRTIO_STAT_DRIVER;
     virtio_pci_set_status(&gs_virtio_rng_hw, status);
 
-    // negotiate features
-    u64 features = virtio_pci_get_device_features(&gs_virtio_rng_hw);
-    printf("device features: 0x%016llx\n", features);
-    // negotiate features
-    features &= ~(1 << VIRTIO_F_EVENT_IDX);
-    features &= ~(1 << VIRTIO_F_INDIRECT_DESC);
+    // negotiate features: only accept what this driver actually implements.
+    u64 device_features = virtio_pci_get_device_features(&gs_virtio_rng_hw);
+    printf("device features: 0x%016llx\n", device_features);
+    u64 features = (1ULL << VIRTIO_F_VERSION_1);
+    features &= device_features;
+    if (!(features & (1ULL << VIRTIO_F_VERSION_1))) {
+        printf("virtio rng: VIRTIO_F_VERSION_1 not supported\n");
+        return -6;
+    }
     printf("driver features: 0x%016llx\n", features);
     virtio_pci_set_driver_features(&gs_virtio_rng_hw, features);
 
@@ -79,7 +87,7 @@ int virtio_pci_rng_init(void)
         printf("virtio rng max queue too short");
         return -5;
     }
-    gs_virtio_rng.qsize = max;
+    gs_virtio_rng.qsize = qsize;
 
     int r = virtio_vring_init(&gs_virtio_rng.vr, gs_rng_buf, sizeof(gs_rng_buf), qsize, qnum);
     if (r) {
@@ -124,9 +132,14 @@ int virtio_pci_rng_read(u8 *buf, int len)
 
     volatile u16 *pt_used_idx = &rng->used_idx;
     volatile u16 *pt_idx = &rng->vr.used->idx;
-    // wait cmd done
-    while (*pt_used_idx == *pt_idx)
-        ;
+    // wait cmd done, with timeout to avoid hanging forever
+    u32 start = rdtime();
+    while (*pt_used_idx == *pt_idx) {
+        if (rdtime() - start > VIRTIO_TIMEOUT_TICKS) {
+            printf("virtio_pci_rng_read: timeout\n");
+            return -1;
+        }
+    }
     int rlen = rng->vr.used->ring[rng->used_idx % rng->vr.size].len;
     rng->used_idx += 1;
     return rlen;

@@ -33,17 +33,17 @@ int virtio_blk_init(u32 base)
     status |= VIRTIO_STAT_DRIVER;
     virtio_mmio_set_status(status);
 
-    // negotiate features
-    u64 features = virtio_mmio_get_host_features();
-    printf("device features: 0x%016llx\n", features);
-    features &= ~(1 << VIRTIO_BLK_F_RO);
-    features &= ~(1 << VIRTIO_BLK_F_SCSI);
-    features &= ~(1 << VIRTIO_BLK_F_FLUSH);
-    features &= ~(1 << VIRTIO_BLK_F_CONFIG_WCE);
-    features &= ~(1 << VIRTIO_BLK_F_MQ);
-    features &= ~(1 << VIRTIO_F_ANY_LAYOUT);
-    features &= ~(1 << VIRTIO_F_EVENT_IDX);
-    features &= ~(1 << VIRTIO_F_INDIRECT_DESC);
+    // negotiate features: only accept what this driver actually implements.
+    // The driver implements basic read/write only, so VIRTIO_F_VERSION_1 is
+    // the sole feature it can safely acknowledge.
+    u64 device_features = virtio_mmio_get_host_features();
+    printf("device features: 0x%016llx\n", device_features);
+    u64 features = (1ULL << VIRTIO_F_VERSION_1);
+    features &= device_features;
+    if (!(features & (1ULL << VIRTIO_F_VERSION_1))) {
+        printf("virtio blk: VIRTIO_F_VERSION_1 not supported\n");
+        return -6;
+    }
     printf("driver features: 0x%016llx\n", features);
     virtio_mmio_set_guest_features(features);
 
@@ -78,7 +78,7 @@ int virtio_blk_init(u32 base)
         return -5;
     }
     printf("queue_0 max size: %d\n", max);
-    gs_virtio_blk.qsize = max;
+    gs_virtio_blk.qsize = qsize;
 
     int r = virtio_vring_init(&gs_virtio_blk.vr, gs_blk_buf, sizeof(gs_blk_buf), qsize, qnum);
     if (r) {
@@ -104,7 +104,7 @@ int virtio_blk_init(u32 base)
 
 void virtio_blk_cfg(u32 cfg_addr)
 {
-    struct virtio_blk_cfg *cfg = (struct virtio_blk_cfg *)cfg_addr;
+    volatile struct virtio_blk_cfg *cfg = (volatile struct virtio_blk_cfg *)cfg_addr;
 
     gs_virtio_blk.capacity = cfg->capacity;
     printf("capacity: %lld\n", cfg->capacity);
@@ -120,17 +120,19 @@ void virtio_blk_rw(struct blk_buf *b)
 {
     int idx[3];
     int qnum = 0;
-    u64 sector = b->addr / SECTOR_SZIE;
     struct virtio_blk *blk = &gs_virtio_blk;
-    u64 sector_end = (b->addr + b->data_len) / SECTOR_SZIE;
+    u64 sector = (u64)b->addr / SECTOR_SZIE;
+    u64 sector_end = ((u64)b->addr + b->data_len) / SECTOR_SZIE;
 
-    if (sector_end > blk->capacity) {
-        printf("virtio_blk_rw: invalid data length!\n");
+    // reject unaligned / empty requests and out-of-range accesses
+    if ((b->addr % SECTOR_SZIE) || (b->data_len == 0) ||
+        (b->data_len % SECTOR_SZIE) || (sector_end > blk->capacity)) {
+        printf("virtio_blk_rw: invalid addr/len!\n");
         return;
     }
 
     for (int i = 0; i < 3; ++i) {
-        idx[i] = blk->avail_idx++ % BLK_QSIZE;
+        idx[i] = blk->avail_idx++ % blk->vr.size;
     }
 
     struct virtio_blk_req *req = &blk->ops[idx[0]];
@@ -155,16 +157,21 @@ void virtio_blk_rw(struct blk_buf *b)
     b->flag = 1;
     blk->info[idx[0]] = b;
 
-    virtio_vring_add_avail(blk->vr.avail, idx[0], BLK_QSIZE);
+    virtio_vring_add_avail(blk->vr.avail, idx[0], blk->vr.size);
     virtio_mmio_set_notify(qnum);
 
     //disable_irq();
     //printf("virtio_blk_rw waiting, b: %p ...\n", b);
     //enable_irq();
     volatile u16 *pflag = &b->flag;
-    // wait cmd done
-    while (*pflag == 1)
-        ;
+    // wait cmd done, with timeout to avoid hanging forever
+    u32 start = rdtime();
+    while (*pflag == 1) {
+        if (rdtime() - start > VIRTIO_TIMEOUT_TICKS) {
+            printf("virtio_blk_rw: timeout\n");
+            break;
+        }
+    }
     blk->info[idx[0]] = NULL;
     //printf("virtio_blk_rw done, b->flag: %d\n", b->flag);
 }
@@ -180,7 +187,7 @@ void virtio_blk_intr(void)
     // adds an entry to the used ring.
     dsb();
     while (blk->used_idx != blk->vr.used->idx) {
-        int id = blk->vr.used->ring[blk->used_idx % BLK_QSIZE].id;
+        int id = blk->vr.used->ring[blk->used_idx % blk->vr.size].id;
         //printf("virtio_blk_intr id: %d, status: 0x%02x\n", id, blk->status[id]);
         if (blk->status[id] != 0) {
             printf("virtio_blk_intr status: %d\n", blk->status[id]);
