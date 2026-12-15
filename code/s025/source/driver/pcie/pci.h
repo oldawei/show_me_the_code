@@ -27,6 +27,17 @@
 #define PCI_BAR_MIN_SZ          (4*1024)
 #define PCI_MSIX_MAX_IRQS       32
 
+/* compile with -DPCI_DEBUG=1 to dump capability/BAR probing details */
+#ifndef PCI_DEBUG
+#define PCI_DEBUG               0
+#endif
+
+#if PCI_DEBUG
+#define PLOG(...)               printf(__VA_ARGS__)
+#else
+#define PLOG(...)               do { } while (0)
+#endif
+
 #define PCI_MSIX_ENABLE 0x8000
 struct pci_msix_cap {
     u8 cap_vndr; /* Generic PCI field: PCI_CAP_ID_VNDR */
@@ -43,6 +54,8 @@ struct pci_msix_cap {
 struct pci_msix {
     int bar_num;
     int irq_num;
+    int irq_used;   /* number of vectors actually given an irq */
+    u32 irq_base;   /* first irq number handed to this function, 0 if none */
     u32 tbl_addr;
     u32 pba_addr;
 };
@@ -64,6 +77,7 @@ void pci_config_write32(u32 offset, u32 val);
 void pci_config_read(void *buf, u32 len, u32 offset);
 u32 pci_device_probe(u16 vendor_id, u16 device_id);
 void pci_set_msix(struct pci_msix *msix, u32 pci_base, u32 pos, trap_handler_fn *msix_isr, int isr_cnt);
+void pci_msix_close(struct pci_msix *msix);
 u32 pci_alloc_irq_number(void);
 u32 pci_alloc_mmio(u32 sz);
 #endif /* PCI_H_ */

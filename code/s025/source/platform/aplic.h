@@ -95,6 +95,7 @@ void aplic_set_idc(struct aplic *aplic, int hart, int idelivery, int ithreshold)
 int aplic_get_claimi(int aplic_mode, int hart);
 void aplic_enable_irq(int aplic_mode, int dm_mode, int irq, int enable);
 void aplic_enable(int irq);
+void aplic_disable(int irq);
 void aplic_init(int mode);
 
 

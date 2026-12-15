@@ -88,5 +88,6 @@ int virtio_blk_init(u32 base);
 void virtio_blk_cfg(u32 base);
 void virtio_blk_rw(struct blk_buf *b);
 int virtio_blk_intr(int irq);
+int virtio_blk_close(void);
 
 #endif /* VIRTIO_BLK_H_ */

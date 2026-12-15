@@ -241,6 +241,12 @@ void virtio_mmio_blk_test(void)
 		}
 	}
 
+	// verify a clean shutdown followed by a fresh init
+	if (virtio_blk_close() || virtio_blk_init(VIRTIO1_ADDR) < 0) {
+		printf("mmio blk close/reinit failed\n");
+		return;
+	}
+
 	printf("virtio-mmio-blk test passed!\n");
 }
 

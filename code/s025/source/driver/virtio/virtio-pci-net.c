@@ -210,7 +210,7 @@ int virtio_pci_net_tx(u8 *buf, int buf_len)
     idx[0] = net->tx_avail_idx++ % net->tx_vr.size;
     idx[1] = net->tx_avail_idx++ % net->tx_vr.size;
 
-    printf("tx idx: %d, %d\n", idx[0], idx[1]);
+    VLOG("tx idx: %d, %d\n", idx[0], idx[1]);
     //printf("buf: %p, len: %d\n", buf, len);
     //printf("idx: %d, avail: %d, used_idx: %d, used->idx: %d\n",
     //    idx, net->tx_vr.avail->idx, net->tx_used_idx, net->tx_vr.used->idx);
@@ -265,7 +265,7 @@ int virtio_pci_net_rx(u8 *buf)
     //printf("virtio_rng_read done, b: %p\n", buf);
     int nn = net->rx_used_idx % net->rx_vr.size;
     net->rx_used_idx += 1;
-    printf("rx idx: %d\n", nn);
+    VLOG("rx idx: %d\n", nn);
 
     int idx = net->rx_vr.used->ring[nn].id;
     if (idx < 0 || idx >= (int)net->rx_vr.size) {
@@ -279,13 +279,13 @@ int virtio_pci_net_rx(u8 *buf)
     if (rlen > VIRTIO_NET_PKT_LEN) {
         rlen = VIRTIO_NET_PKT_LEN;
     }
-    printf("rlen: %d\n", rlen);
+    VLOG("rlen: %d\n", rlen);
     memcpy(buf, net->rx_pkt[idx].pkt, rlen);
 
     for (int i = 0; i < rlen; ++i) {
-        printf("%02x%s", buf[i], ((i + 1) % 16 == 0) ? "\n" : " ");
+        VLOG("%02x%s", buf[i], ((i + 1) % 16 == 0) ? "\n" : " ");
     }
-    printf("\n");
+    VLOG("\n");
 
     virtio_vring_add_avail(net->rx_vr.avail, idx, net->rx_vr.size);
     virtio_pci_set_queue_notify(&gs_virtio_net_hw, qnum);
@@ -322,10 +322,20 @@ int virtio_pci_net_intr(int irq)
 
 int virtio_pci_net_close(void)
 {
+    struct virtio_net *net = &gs_virtio_net;
+
+    /* stop msi-x delivery before resetting the device */
+    pci_msix_close(&gs_virtio_net_hw.msix);
+
     /* Quiesce device */
     virtio_pci_set_status(&gs_virtio_net_hw, VIRTIO_STAT_FAILED);
     // reset device
     virtio_pci_set_status(&gs_virtio_net_hw, 0);
+
+    net->rx_used_idx = 0;
+    net->rx_avail_idx = 0;
+    net->tx_used_idx = 0;
+    net->tx_avail_idx = 0;
 
     return 0;
 }

@@ -37,12 +37,12 @@ int virtio_pci_read_caps(virtio_pci_hw_t *hw, u32 pci_base, trap_handler_fn *msi
     //struct virtio_pci_hw *hw = &g_hw;
 
     pos = pci_config_read8(pci_base + PCI_ADDR_CAP);
-    printf("cap: 0x%08x\n", pci_base + PCI_ADDR_CAP);
+    VLOG("cap: 0x%08x\n", pci_base + PCI_ADDR_CAP);
 
     while (pos) {
-        printf("pos: 0x%02x\n", pos);
+        VLOG("pos: 0x%02x\n", pos);
         pos += pci_base;
-        printf("cap: 0x%08x\n", pos);
+        VLOG("cap: 0x%08x\n", pos);
         pci_config_read(&cap, sizeof(cap), pos);
 
         // never trust the capability chain: a short VNDR capability would
@@ -68,7 +68,7 @@ int virtio_pci_read_caps(virtio_pci_hw_t *hw, u32 pci_base, trap_handler_fn *msi
 			 * cap; next two bytes are the flags.
 			 */
 			u16 flags = ((u16 *)&cap)[1];
-             printf("flags: 0x%04x\n", flags);
+             VLOG("flags: 0x%04x\n", flags);
 
 			if (flags & PCI_MSIX_ENABLE)
 				hw->use_msix = VIRTIO_MSIX_ENABLED;
@@ -77,12 +77,12 @@ int virtio_pci_read_caps(virtio_pci_hw_t *hw, u32 pci_base, trap_handler_fn *msi
         }
 
         if (cap.cap_vndr != PCI_CAP_ID_VNDR) {
-			printf("[%2x] skipping non VNDR cap id: %02x\n",
+			VLOG("[%2x] skipping non VNDR cap id: %02x\n",
 				    pos, cap.cap_vndr);
 			goto next;
 		}
 
-        printf("[%2x] cfg type: %u, bar: %u, offset: %04x, len: %u\n",
+        VLOG("[%2x] cfg type: %u, bar: %u, offset: %04x, len: %u\n",
 			    pos, cap.cfg_type, cap.bar, cap.offset, cap.length);
 
         if (cap.bar >= 6) {
@@ -129,12 +129,12 @@ next:
         return -2;
     }
 
-    printf("found modern virtio pci device.\n");
-    printf("use_msix: %d\n", hw->use_msix);
-	printf("common cfg mapped at: %p\n", hw->common_cfg);
-    printf("isr cfg mapped at: %p\n", hw->isr_cfg);
-	printf("device cfg mapped at: %p\n", hw->device_cfg);
-	printf("notify base: %p, notify off multiplier: %u\n", hw->notify_cfg, hw->notify_off_multiplier);
+    VLOG("found modern virtio pci device.\n");
+    VLOG("use_msix: %d\n", hw->use_msix);
+	VLOG("common cfg mapped at: %p\n", hw->common_cfg);
+    VLOG("isr cfg mapped at: %p\n", hw->isr_cfg);
+	VLOG("device cfg mapped at: %p\n", hw->device_cfg);
+	VLOG("notify base: %p, notify off multiplier: %u\n", hw->notify_cfg, hw->notify_off_multiplier);
 
     return 0;
 }
@@ -359,9 +359,10 @@ int virtio_pci_negotiate_driver_features(virtio_pci_hw_t *hw, u64 features)
 
 void virtio_pci_print_common_cfg(virtio_pci_hw_t *hw)
 {
+#if VIRTIO_DEBUG
     volatile u32 *cap = (volatile u32 *)hw->common_cfg;
     for (int i = 0; i < sizeof(struct virtio_pci_common_cfg)/sizeof(u32); ++i) {
-        printf("cap[%d]: 0x%08x\n", i, cap[i]);
+        VLOG("cap[%d]: 0x%08x\n", i, cap[i]);
     }
 
     for (int i = 0; i < 8; ++i) {
@@ -370,10 +371,13 @@ void virtio_pci_print_common_cfg(virtio_pci_hw_t *hw)
 
         u32 notify_off = virtio_pci_get_queue_notify_off(hw, i);
         u32 vsize = virtio_vring_size(qsize);
-        printf("queue[%d] qsize: 0x%08x, vsize: 0x%08x, notify_off: 0x%08x\n", i, qsize, vsize, notify_off);
+        VLOG("queue[%d] qsize: 0x%08x, vsize: 0x%08x, notify_off: 0x%08x\n", i, qsize, vsize, notify_off);
     }
     u64 features = virtio_pci_get_device_features(hw);
-    printf("features: 0x%016llx\n", features);
+    VLOG("features: 0x%016llx\n", features);
+#else
+    (void)hw;
+#endif
 }
 
 u32 virtio_pci_get_config(virtio_pci_hw_t *hw, int offset, int size)

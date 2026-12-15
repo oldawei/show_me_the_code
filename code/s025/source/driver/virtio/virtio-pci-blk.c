@@ -275,10 +275,21 @@ int virtio_pci_blk_intr(int irq)
 
 int virtio_pci_blk_close(void)
 {
+    struct virtio_blk *blk = &gs_virtio_blk;
+
+    /* stop msi-x delivery before resetting the device */
+    pci_msix_close(&gs_virtio_blk_hw.msix);
+
     /* Quiesce device */
     virtio_pci_set_status(&gs_virtio_blk_hw, VIRTIO_STAT_FAILED);
     // reset device
     virtio_pci_set_status(&gs_virtio_blk_hw, 0);
+
+    blk->used_idx = 0;
+    blk->avail_idx = 0;
+    for (int i = 0; i < BLK_QSIZE; ++i) {
+        blk->info[i] = NULL;
+    }
 
     return 0;
 }

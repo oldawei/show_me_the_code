@@ -158,7 +158,11 @@ void aplic_enable_irq(int aplic_mode, int dm_mode, int irq, int enable)
         aplic_set_target_msi(aplic, irq, 0, 0, irq);
         aplic_set_sourcecfg(aplic, irq, APLIC_SM_LEVEL_HIGH);
         aplic_set_ie(aplic, irq, enable);
-        imsic_enable(aplic_mode, irq);
+        if (enable) {
+            imsic_enable(aplic_mode, irq);
+        } else {
+            imsic_disable(aplic_mode, irq);
+        }
     } else {
         aplic_set_target_direct(aplic, irq, 0, 1);
         aplic_set_sourcecfg(aplic, irq, APLIC_SM_LEVEL_HIGH);
@@ -169,6 +173,16 @@ void aplic_enable_irq(int aplic_mode, int dm_mode, int irq, int enable)
 void aplic_enable(int irq)
 {
     aplic_enable_irq(APLIC_MACHINE, APLIC_DM_MSI, irq, 1);
+}
+
+/*
+ * Stop delivering an interrupt to this hart (APLIC source IE and the IMSIC
+ * EI are separate gates, both have to be closed). Used when a driver is
+ * shut down but the trap takes the interrupt id from the IMSIC.
+ */
+void aplic_disable(int irq)
+{
+    aplic_enable_irq(APLIC_MACHINE, APLIC_DM_MSI, irq, 0);
 }
 
 // dm_mode: APLIC_DM_DIRECT - direct, APLIC_DM_MSI - msi

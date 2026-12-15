@@ -189,10 +189,18 @@ int virtio_pci_rng_intr(int irq)
 
 int virtio_pci_rng_close(void)
 {
+    struct virtio_rng *rng = &gs_virtio_rng;
+
+    /* stop msi-x delivery before resetting the device */
+    pci_msix_close(&gs_virtio_rng_hw.msix);
+
     /* Quiesce device */
     virtio_pci_set_status(&gs_virtio_rng_hw, VIRTIO_STAT_FAILED);
     // reset device
     virtio_pci_set_status(&gs_virtio_rng_hw, 0);
+
+    rng->used_idx = 0;
+    rng->avail_idx = 0;
 
     return 0;
 }

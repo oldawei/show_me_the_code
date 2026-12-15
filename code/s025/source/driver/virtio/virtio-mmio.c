@@ -16,10 +16,10 @@
 
 void virtio_mmio_init(u32 base)
 {
-    printf("0x%08x\n", virtio_mmio_read_reg(base, VIRTIO_MMIO_MAGIC_VALUE));
-    printf("0x%08x\n", virtio_mmio_read_reg(base, VIRTIO_MMIO_VERSION));
-    printf("0x%08x\n", virtio_mmio_read_reg(base, VIRTIO_MMIO_DEVICE_ID));
-    printf("0x%08x\n", virtio_mmio_read_reg(base, VIRTIO_MMIO_VENDOR_ID));
+    VLOG("0x%08x\n", virtio_mmio_read_reg(base, VIRTIO_MMIO_MAGIC_VALUE));
+    VLOG("0x%08x\n", virtio_mmio_read_reg(base, VIRTIO_MMIO_VERSION));
+    VLOG("0x%08x\n", virtio_mmio_read_reg(base, VIRTIO_MMIO_DEVICE_ID));
+    VLOG("0x%08x\n", virtio_mmio_read_reg(base, VIRTIO_MMIO_VENDOR_ID));
 }
 
 u32 virtio_mmio_read_reg(u32 base, u32 addr)

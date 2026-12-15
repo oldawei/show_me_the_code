@@ -27,4 +27,19 @@
 /* Busy-wait timeout for command completion (1 second @ D_CLOCK_RATE) */
 #define VIRTIO_TIMEOUT_TICKS        (D_CLOCK_RATE)
 
+/*
+ * Per-request driver chatter (tx/rx indices, packet dumps, capability
+ * dumps). Compile with -DVIRTIO_DEBUG=1 to get it back; init-time summary
+ * and error messages are always printed.
+ */
+#ifndef VIRTIO_DEBUG
+#define VIRTIO_DEBUG                0
+#endif
+
+#if VIRTIO_DEBUG
+#define VLOG(...)                   printf(__VA_ARGS__)
+#else
+#define VLOG(...)                   do { } while (0)
+#endif
+
 #endif /* VIRTIO_H_ */

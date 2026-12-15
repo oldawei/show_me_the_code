@@ -254,3 +254,25 @@ int virtio_blk_intr(int irq)
 
     return 0;
 }
+
+int virtio_blk_close(void)
+{
+    struct virtio_blk *blk = &gs_virtio_blk;
+
+    /* stop interrupts before tearing the queue down */
+    aplic_disable(APLIC_VIRTIO1_IRQ);
+    set_ext_handler(NULL, APLIC_VIRTIO1_IRQ);
+
+    /* Quiesce device */
+    virtio_mmio_set_status(blk->base, VIRTIO_STAT_FAILED);
+    // reset device
+    virtio_mmio_reset_device(blk->base);
+
+    blk->used_idx = 0;
+    blk->avail_idx = 0;
+    for (int i = 0; i < BLK_QSIZE; ++i) {
+        blk->info[i] = NULL;
+    }
+
+    return 0;
+}

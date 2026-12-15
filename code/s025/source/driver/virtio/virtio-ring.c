@@ -1,4 +1,5 @@
 #include "riscv.h"
+#include "virtio.h"
 #include "virtio-ring.h"
 #include "printf/printf.h"
 
@@ -27,16 +28,16 @@ int virtio_vring_init(struct vring *vr, u8 *buf, u32 buf_len, u32 qsize, int qid
         return -1;
     }
 
-	printf("buf: %p, len: %d, qsize: %d\n", buf, buf_len, qsize);
+	VLOG("buf: %p, len: %d, qsize: %d\n", buf, buf_len, qsize);
 
 	vr->size = qsize;
 	vr->qid = qid;
 	vr->desc = (struct vring_desc *)VQ_ALIGN(buf);
-	printf("vr->desc: %p\n", vr->desc);
+	VLOG("vr->desc: %p\n", vr->desc);
 	vr->avail = (struct vring_avail *)VQ_ALIGN(buf + qsize * sizeof(struct vring_desc));
-	printf("vr->avail: %p\n", vr->avail);
+	VLOG("vr->avail: %p\n", vr->avail);
 	vr->used = (struct vring_used *)VQ_ALIGN(&vr->avail->ring[qsize]);
-	printf("vr->used: %p\n", vr->used);
+	VLOG("vr->used: %p\n", vr->used);
 
 	// start from an empty ring: a previous use of this buffer (e.g. after a
 	// device reset + re-init following a timeout) may have left stale

@@ -112,18 +112,22 @@ static void pci_setup_bars(u32 pci_base)
         u32 bar = pci_config_read32(bar_reg);
 
         if (bar & PCI_BAR_IS_IO) {
-            printf("bar%d: i/o bar 0x%08x (skipped)\n", i, bar);
+            PLOG("bar%d: i/o bar 0x%08x (skipped)\n", i, bar);
             continue;
         }
 
         int is_64 = ((bar & 0x6) == PCI_BAR_IS_MEM64);
+        if (is_64 && i == 5) {
+            printf("bar5: 64-bit BAR has no room for its high half\n");
+            continue;
+        }
         u64 sz = pci_bar_probe_size(bar_reg, is_64);
         if (sz == 0) {
-            printf("bar%d: not implemented\n", i);
+            PLOG("bar%d: not implemented\n", i);
             continue;
         }
         if (sz < PCI_BAR_MIN_SZ) {
-            printf("bar%d: size 0x%x below minimum, skipped\n", i, (u32)sz);
+            PLOG("bar%d: size 0x%x below minimum, skipped\n", i, (u32)sz);
             pci_config_write32(bar_reg, 0);
             continue;
         }
@@ -140,7 +144,7 @@ static void pci_setup_bars(u32 pci_base)
         }
         __sync_synchronize();
 
-        printf("bar%d: 0x%08x -> 0x%08x, size 0x%x%s\n", i, bar, addr, (u32)sz,
+        PLOG("bar%d: 0x%08x -> 0x%08x, size 0x%x%s\n", i, bar, addr, (u32)sz,
                 is_64 ? " (64-bit)" : "");
 
         if (is_64) {
@@ -158,8 +162,8 @@ u32 pci_device_probe(u16 vendor_id, u16 device_id)
 {
     u32 pci_id = ((u32)device_id << 16) | vendor_id;
 
-    printf("vendor_id: 0x%08x\n", vendor_id);
-    printf("device_id: 0x%08x\n", device_id);
+    PLOG("vendor_id: 0x%08x\n", vendor_id);
+    PLOG("device_id: 0x%08x\n", device_id);
 
     for (int bus = 0; bus < 256; bus++) {
         for (int dev = 0; dev < 32; dev++) {
@@ -179,10 +183,10 @@ u32 pci_device_probe(u16 vendor_id, u16 device_id)
                     continue;
                 }
 
-                printf("found at bus %d dev %d func %d (ecam 0x%08x)\n",
+                PLOG("found at bus %d dev %d func %d (ecam 0x%08x)\n",
                         bus, dev, func, fbase);
                 pci_setup_bars(fbase);
-                printf("bar_addr : 0x%08x\n", fbase);
+                PLOG("bar_addr : 0x%08x\n", fbase);
                 return fbase;
             }
         }
@@ -229,19 +233,21 @@ void pci_set_msix(struct pci_msix *msix, u32 pci_base, u32 pos, trap_handler_fn 
     pci_config_write16(pos + 2, (u16)(cap.ctrl | MSIX_ENABLE_BIT | MSIX_MASK_BIT));
     pci_config_read(&cap, sizeof(cap), pos);
 
-    printf("ctrl: 0x%04x\n", cap.ctrl);
-    printf("table: 0x%08x\n", cap.table);
-    printf("pba: 0x%08x\n", cap.pba);
-    printf("irq_num: %d\n", irq_num);
-    printf("msix_bar: %d\n", msix_bar);
-    printf("tbl_off: 0x%08x\n", tbl_off);
-    printf("pba_off: 0x%08x\n", pba_off);
-    printf("msix_addr: 0x%08x\n", msix_addr);
-    printf("tbl_addr: 0x%08x\n", tbl_addr);
-    printf("pba_addr: 0x%08x\n", pba_addr);
+    PLOG("ctrl: 0x%04x\n", cap.ctrl);
+    PLOG("table: 0x%08x\n", cap.table);
+    PLOG("pba: 0x%08x\n", cap.pba);
+    PLOG("irq_num: %d\n", irq_num);
+    PLOG("msix_bar: %d\n", msix_bar);
+    PLOG("tbl_off: 0x%08x\n", tbl_off);
+    PLOG("pba_off: 0x%08x\n", pba_off);
+    PLOG("msix_addr: 0x%08x\n", msix_addr);
+    PLOG("tbl_addr: 0x%08x\n", tbl_addr);
+    PLOG("pba_addr: 0x%08x\n", pba_addr);
 
     msix->bar_num = msix_bar;
     msix->irq_num = irq_num;
+    msix->irq_used = 0;
+    msix->irq_base = 0;
     msix->tbl_addr = tbl_addr;
     msix->pba_addr = pba_addr;
 
@@ -261,6 +267,10 @@ void pci_set_msix(struct pci_msix *msix, u32 pci_base, u32 pos, trap_handler_fn 
             tbl[i].ctrl = 1;
             continue;
         }
+        if (msix->irq_base == 0) {
+            msix->irq_base = irq;
+        }
+        msix->irq_used += 1;
 
         tbl[i].addr_l = imsic_addr;
         tbl[i].addr_h = 0;
@@ -275,6 +285,26 @@ void pci_set_msix(struct pci_msix *msix, u32 pci_base, u32 pos, trap_handler_fn 
     // unmask the function once all vectors point at valid IMSIC addresses
     pci_config_write16(pos + 2, (u16)((cap.ctrl & ~MSIX_MASK_BIT) | MSIX_ENABLE_BIT));
     dsb();
+}
+
+/*
+ * Stop delivering this function's MSI-X interrupts and detach the handlers.
+ * Called from the virtual *_close() paths, before the device is reset.
+ */
+void pci_msix_close(struct pci_msix *msix)
+{
+    if (msix->irq_base == 0) {
+        return;
+    }
+
+    for (int i = 0; i < msix->irq_used; ++i) {
+        int irq = msix->irq_base + i;
+        aplic_disable(irq);
+        set_ext_handler(NULL, irq);
+    }
+
+    msix->irq_base = 0;
+    msix->irq_used = 0;
 }
 
 u32 pci_alloc_irq_number(void)
