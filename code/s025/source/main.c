@@ -78,19 +78,24 @@ void virtio_pci_net_test(void)
 	            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0xa8, 0x01, 0x64 };
 	printf("buf: %p\n", buf);
 	for (int i = 0; i < 16; ++i) {
-		r = virtio_pci_net_tx(buf, sizeof(buf));
+		// exercise both completion interfaces
+		r = (i & 1) ? virtio_pci_net_tx_poll(buf, sizeof(buf))
+		            : virtio_pci_net_tx(buf, sizeof(buf));
 		if (r < 0) {
-			printf("virtio-pci-net: tx failed\n");
+			printf("virtio-pci-net: tx failed (%s)\n", (i & 1) ? "poll" : "irq");
 			return;
 		}
 	}
 
-	// rejected inputs must not reach the device
-	if (virtio_pci_net_tx(NULL, sizeof(buf)) >= 0 ||
-	    virtio_pci_net_tx(buf, 0) >= 0 ||
-	    virtio_pci_net_tx(buf, VIRTIO_NET_PKT_LEN + 1) >= 0) {
-		printf("virtio-pci-net: invalid tx accepted\n");
-		return;
+	// rejected inputs must not reach the device (both interfaces)
+	int (*tx_fns[])(u8 *, int) = { virtio_pci_net_tx, virtio_pci_net_tx_poll };
+	for (int k = 0; k < 2; ++k) {
+		if (tx_fns[k](NULL, sizeof(buf)) >= 0 ||
+		    tx_fns[k](buf, 0) >= 0 ||
+		    tx_fns[k](buf, VIRTIO_NET_PKT_LEN + 1) >= 0) {
+			printf("virtio-pci-net: invalid tx accepted\n");
+			return;
+		}
 	}
 
 	printf("done\n");
@@ -110,9 +115,23 @@ void virtio_pci_rng_test(void)
 	u32 buf[4] = { 0 };
 
 	for (int n = 0; n < 16; ++n){
-		printf("==== %d ====\n", n);
-		int rlen = virtio_pci_rng_read((u8 *)buf, sizeof(buf));
-		(void)rlen;
+		printf("==== %d (%s) ====\n", n, (n & 1) ? "poll" : "irq");
+		u32 irqs_before = virtio_pci_rng_irq_count();
+		int rlen = (n & 1) ? virtio_pci_rng_read_poll((u8 *)buf, sizeof(buf))
+		                   : virtio_pci_rng_read((u8 *)buf, sizeof(buf));
+		if (rlen < 0) {
+			printf("virtio-pci-rng read failed\n");
+			return;
+		}
+		u32 irqs_after = virtio_pci_rng_irq_count();
+		if (!(n & 1) && irqs_after == irqs_before) {
+			printf("virtio-pci-rng: irq mode got no interrupt\n");
+			return;
+		}
+		if ((n & 1) && irqs_after != irqs_before) {
+			printf("virtio-pci-rng: poll mode got an interrupt\n");
+			return;
+		}
 		//printf("rlen: %d\n", rlen);
 
 		for (int i = 0; i < sizeof(buf)/sizeof(buf[0]); i += 4) {
@@ -124,11 +143,13 @@ void virtio_pci_rng_test(void)
 		}
 	}
 
-	// rejected inputs must not reach the device
-	if (virtio_pci_rng_read(NULL, sizeof(buf)) >= 0 ||
-	    virtio_pci_rng_read((u8 *)buf, 0) >= 0) {
-		printf("virtio-pci-rng: invalid read accepted\n");
-		return;
+	// rejected inputs must not reach the device (both interfaces)
+	int (*rng_rd[])(u8 *, int) = { virtio_pci_rng_read, virtio_pci_rng_read_poll };
+	for (int k = 0; k < 2; ++k) {
+		if (rng_rd[k](NULL, sizeof(buf)) >= 0 || rng_rd[k]((u8 *)buf, 0) >= 0) {
+			printf("virtio-pci-rng: invalid read accepted\n");
+			return;
+		}
 	}
 
 	printf("virtio-pci-rng test passed!\n");
@@ -191,18 +212,24 @@ void virtio_pci_blk_test(void)
 	struct blk_buf req = { 0 };
 	printf("blk test...\n");
 	for (int n = 0; n < TEST_CNT; ++n) {
-		printf("==== n: %d ====\n", n);
+		printf("==== n: %d (%s) ====\n", n, (n & 1) ? "poll" : "irq");
 		// use a per-offset pattern so reading the wrong sector is detected
 		for (int i = 0; i < dlen; ++i) {
 			buf[i] = (u8)(i + n);
 		}
+
+		// exercise both completion interfaces
+		int poll_mode = n & 1;
+		int (*blk_rw)(struct blk_buf *) = poll_mode ? virtio_pci_blk_rw_poll
+		                                            : virtio_pci_blk_rw;
+		u32 irqs_before = virtio_pci_blk_irq_count();
 
 		// blk write
 		req.addr = n * dlen;
 		req.data = buf;
 		req.data_len = dlen;
 		req.is_write = 1;
-		if (virtio_pci_blk_rw(&req) != 0) {
+		if (blk_rw(&req) != 0) {
 			printf("pci blk write failed at %d\n", req.addr);
 			return;
 		}
@@ -217,7 +244,7 @@ void virtio_pci_blk_test(void)
 		req.data = buf;
 		req.data_len = dlen;
 		req.is_write = 0;
-		if (virtio_pci_blk_rw(&req) != 0) {
+		if (blk_rw(&req) != 0) {
 			printf("pci blk read failed at %d\n", req.addr);
 			return;
 		}
@@ -230,9 +257,21 @@ void virtio_pci_blk_test(void)
 				return;
 			}
 		}
+
+		// irq mode must be woken by an interrupt, poll mode must not be
+		u32 irqs_after = virtio_pci_blk_irq_count();
+		if (!poll_mode && irqs_after == irqs_before) {
+			printf("pci blk: irq mode got no interrupt\n");
+			return;
+		}
+		if (poll_mode && irqs_after != irqs_before) {
+			printf("pci blk: poll mode got an interrupt\n");
+			return;
+		}
 	}
 
-	if (blk_negative_tests(virtio_pci_blk_rw, "virtio-pci-blk") < 0) {
+	if (blk_negative_tests(virtio_pci_blk_rw, "virtio-pci-blk") < 0 ||
+	    blk_negative_tests(virtio_pci_blk_rw_poll, "virtio-pci-blk-poll") < 0) {
 		return;
 	}
 
@@ -252,10 +291,21 @@ void virtio_mmio_rng_test(void)
 	u32 buf[4] = { 0 };
 
 	for (int n = 0; n < 16; ++n) {
-		printf("==== mmio rng %d ====\n", n);
-		int rlen = virtio_rng_read((u8 *)buf, sizeof(buf));
+		printf("==== mmio rng %d (%s) ====\n", n, (n & 1) ? "poll" : "irq");
+		u32 irqs_before = virtio_rng_irq_count();
+		int rlen = (n & 1) ? virtio_rng_read_poll((u8 *)buf, sizeof(buf))
+		                   : virtio_rng_read((u8 *)buf, sizeof(buf));
 		if (rlen < 0) {
 			printf("virtio-mmio-rng read failed\n");
+			return;
+		}
+		u32 irqs_after = virtio_rng_irq_count();
+		if (!(n & 1) && irqs_after == irqs_before) {
+			printf("virtio-mmio-rng: irq mode got no interrupt\n");
+			return;
+		}
+		if ((n & 1) && irqs_after != irqs_before) {
+			printf("virtio-mmio-rng: poll mode got an interrupt\n");
 			return;
 		}
 
@@ -268,11 +318,13 @@ void virtio_mmio_rng_test(void)
 		}
 	}
 
-	// rejected inputs must not reach the device
-	if (virtio_rng_read(NULL, sizeof(buf)) >= 0 ||
-	    virtio_rng_read((u8 *)buf, 0) >= 0) {
-		printf("virtio-mmio-rng: invalid read accepted\n");
-		return;
+	// rejected inputs must not reach the device (both interfaces)
+	int (*rng_rd[])(u8 *, int) = { virtio_rng_read, virtio_rng_read_poll };
+	for (int k = 0; k < 2; ++k) {
+		if (rng_rd[k](NULL, sizeof(buf)) >= 0 || rng_rd[k]((u8 *)buf, 0) >= 0) {
+			printf("virtio-mmio-rng: invalid read accepted\n");
+			return;
+		}
 	}
 
 	printf("virtio-mmio-rng test passed!\n");
@@ -290,18 +342,24 @@ void virtio_mmio_blk_test(void)
 	struct blk_buf req = { 0 };
 	printf("mmio blk test...\n");
 	for (int n = 0; n < TEST_CNT; ++n) {
-		printf("==== mmio blk %d ====\n", n);
+		printf("==== mmio blk %d (%s) ====\n", n, (n & 1) ? "poll" : "irq");
 		// use a per-offset pattern so reading the wrong sector is detected
 		for (int i = 0; i < dlen; ++i) {
 			buf[i] = (u8)(i + n);
 		}
+
+		// exercise both completion interfaces
+		int poll_mode = n & 1;
+		int (*blk_rw)(struct blk_buf *) = poll_mode ? virtio_blk_rw_poll
+		                                            : virtio_blk_rw;
+		u32 irqs_before = virtio_blk_irq_count();
 
 		// blk write
 		req.addr = n * dlen;
 		req.data = buf;
 		req.data_len = dlen;
 		req.is_write = 1;
-		if (virtio_blk_rw(&req) != 0) {
+		if (blk_rw(&req) != 0) {
 			printf("mmio blk write failed at %d\n", req.addr);
 			return;
 		}
@@ -316,7 +374,7 @@ void virtio_mmio_blk_test(void)
 		req.data = buf;
 		req.data_len = dlen;
 		req.is_write = 0;
-		if (virtio_blk_rw(&req) != 0) {
+		if (blk_rw(&req) != 0) {
 			printf("mmio blk read failed at %d\n", req.addr);
 			return;
 		}
@@ -328,9 +386,21 @@ void virtio_mmio_blk_test(void)
 				return;
 			}
 		}
+
+		// irq mode must be woken by an interrupt, poll mode must not be
+		u32 irqs_after = virtio_blk_irq_count();
+		if (!poll_mode && irqs_after == irqs_before) {
+			printf("mmio blk: irq mode got no interrupt\n");
+			return;
+		}
+		if (poll_mode && irqs_after != irqs_before) {
+			printf("mmio blk: poll mode got an interrupt\n");
+			return;
+		}
 	}
 
-	if (blk_negative_tests(virtio_blk_rw, "virtio-mmio-blk") < 0) {
+	if (blk_negative_tests(virtio_blk_rw, "virtio-mmio-blk") < 0 ||
+	    blk_negative_tests(virtio_blk_rw_poll, "virtio-mmio-blk-poll") < 0) {
 		return;
 	}
 
@@ -353,19 +423,24 @@ void virtio_mmio_net_test(void)
 			    0x08, 0x00, 0x06, 0x04, 0x00, 0x01, 0x12, 0x34, 0x56, 0x78, 0x90, 0xab, 0x00, 0x00, 0x00, 0x00,
 	            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xc0, 0xa8, 0x01, 0x64 };
 	for (int i = 0; i < 16; ++i) {
-		r = virtio_net_tx(buf, sizeof(buf));
+		// exercise both completion interfaces
+		r = (i & 1) ? virtio_net_tx_poll(buf, sizeof(buf))
+		            : virtio_net_tx(buf, sizeof(buf));
 		if (r < 0) {
-			printf("virtio-mmio-net tx failed\n");
+			printf("virtio-mmio-net tx failed (%s)\n", (i & 1) ? "poll" : "irq");
 			return;
 		}
 	}
 
-	// rejected inputs must not reach the device
-	if (virtio_net_tx(NULL, sizeof(buf)) >= 0 ||
-	    virtio_net_tx(buf, 0) >= 0 ||
-	    virtio_net_tx(buf, VIRTIO_NET_PKT_LEN + 1) >= 0) {
-		printf("virtio-mmio-net: invalid tx accepted\n");
-		return;
+	// rejected inputs must not reach the device (both interfaces)
+	int (*tx_fns[])(u8 *, int) = { virtio_net_tx, virtio_net_tx_poll };
+	for (int k = 0; k < 2; ++k) {
+		if (tx_fns[k](NULL, sizeof(buf)) >= 0 ||
+		    tx_fns[k](buf, 0) >= 0 ||
+		    tx_fns[k](buf, VIRTIO_NET_PKT_LEN + 1) >= 0) {
+			printf("virtio-mmio-net: invalid tx accepted\n");
+			return;
+		}
 	}
 
 	printf("virtio-mmio-net test done\n");

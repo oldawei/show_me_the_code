@@ -49,6 +49,8 @@ static int virtio_pci_rng_setup(void)
     struct virtio_rng *rng = &gs_virtio_rng;
 
     // drop any bookkeeping left over from a previous (possibly wedged) run
+    rng->done = 0;
+    rng->irq_count = 0;
     rng->used_idx = 0;
     rng->avail_idx = 0;
 
@@ -141,6 +143,8 @@ static void virtio_pci_rng_abort(void)
     virtio_pci_set_status(&gs_virtio_rng_hw, VIRTIO_STAT_FAILED);
     virtio_pci_set_status(&gs_virtio_rng_hw, 0);
 
+    rng->done = 0;
+    rng->irq_count = 0;
     rng->used_idx = 0;
     rng->avail_idx = 0;
 }
@@ -159,32 +163,43 @@ int virtio_pci_rng_init(void)
     return rc;
 }
 
-int virtio_pci_rng_read(u8 *buf, int len)
+static int virtio_pci_rng_submit(u8 *buf, int len, int suppress_irq, int *idx0)
 {
-    int qnum = 0;
     struct virtio_rng *rng = &gs_virtio_rng;
 
     if (!buf || len <= 0 || rng->qsize == 0) {
         return -1;
     }
 
-    int idx = rng->avail_idx++ % rng->vr.size;
+    // polling reaps the used entry itself, so tell the device to stay quiet
+    virtio_vring_set_interrupt(&rng->vr, !suppress_irq);
 
-    //printf("buf: %p, len: %d\n", buf, len);
-    //printf("idx: %d, avail: %d, used_idx: %d, used->idx: %d\n",
-    //    idx, rng->vr.avail->idx, rng->used_idx, rng->vr.used->idx);
+    int idx = rng->avail_idx++ % rng->vr.size;
 
     // fill descriptor: rng buf
     virtio_vring_fill_desc(rng->vr.desc + idx, (u32)buf, len,
             VRING_DESC_F_WRITE, 0);
     virtio_vring_add_avail(rng->vr.avail, idx, rng->vr.size);
-    virtio_pci_set_queue_notify(&gs_virtio_rng_hw, qnum);
+    virtio_pci_set_queue_notify(&gs_virtio_rng_hw, 0);
 
-    volatile u16 *pt_used_idx = &rng->used_idx;
-    volatile u16 *pt_idx = &rng->vr.used->idx;
+    *idx0 = idx;
+    return 0;
+}
+
+/* Interrupt driven variant: virtio_pci_rng_intr() sets rng->done. */
+int virtio_pci_rng_read(u8 *buf, int len)
+{
+    struct virtio_rng *rng = &gs_virtio_rng;
+    int idx0;
+
+    rng->done = 0;
+    if (virtio_pci_rng_submit(buf, len, 0, &idx0)) {
+        return -1;
+    }
+
     // wait cmd done, with timeout to avoid hanging forever
     u32 start = rdtime();
-    while (*pt_used_idx == *pt_idx) {
+    while (!rng->done) {
         if (rdtime() - start > VIRTIO_TIMEOUT_TICKS) {
             // The device may still own the descriptor. Reset it and rebuild
             // the queue so the next call starts from a consistent state.
@@ -195,6 +210,38 @@ int virtio_pci_rng_read(u8 *buf, int len)
             return -1;
         }
     }
+
+    dsb();
+    int rlen = rng->vr.used->ring[rng->used_idx % rng->vr.size].len;
+    rng->used_idx += 1;
+    return rlen;
+}
+
+/* Polling variant: spin directly on the used ring. */
+int virtio_pci_rng_read_poll(u8 *buf, int len)
+{
+    struct virtio_rng *rng = &gs_virtio_rng;
+    int idx0;
+
+    if (virtio_pci_rng_submit(buf, len, 1, &idx0)) {
+        return -1;
+    }
+
+    // the device writes used->idx behind our back: force a re-read
+    volatile u16 *pusr_idx = &rng->vr.used->idx;
+
+    u32 start = rdtime();
+    while (rng->used_idx == *pusr_idx) {
+        if (rdtime() - start > VIRTIO_TIMEOUT_TICKS) {
+            printf("virtio_pci_rng_read_poll: timeout, resetting device\n");
+            if (virtio_pci_rng_setup()) {
+                virtio_pci_rng_abort();
+            }
+            return -1;
+        }
+    }
+
+    dsb();
     int rlen = rng->vr.used->ring[rng->used_idx % rng->vr.size].len;
     rng->used_idx += 1;
     return rlen;
@@ -202,13 +249,23 @@ int virtio_pci_rng_read(u8 *buf, int len)
 
 int virtio_pci_rng_cfg_isr(int irq)
 {
-    printf("virtio-rng cfg: %d\n", irq);
+    (void)irq;
     return 0;
 }
 
 int virtio_pci_rng_intr(int irq)
 {
-    printf("virtio-rng isr: %d\n", irq);
+    struct virtio_rng *rng = &gs_virtio_rng;
+
+    (void)irq;
+    (void)virtio_pci_clear_isr(&gs_virtio_rng_hw);
+    dsb();
+
+    // only wake a waiter when there really is a completed request
+    if (rng->used_idx != rng->vr.used->idx) {
+        rng->done = 1;
+        rng->irq_count += 1;
+    }
     return 0;
 }
 
@@ -224,8 +281,15 @@ int virtio_pci_rng_close(void)
     // reset device
     virtio_pci_set_status(&gs_virtio_rng_hw, 0);
 
+    rng->done = 0;
+    rng->irq_count = 0;
     rng->used_idx = 0;
     rng->avail_idx = 0;
 
     return 0;
+}
+
+u32 virtio_pci_rng_irq_count(void)
+{
+    return gs_virtio_rng.irq_count;
 }

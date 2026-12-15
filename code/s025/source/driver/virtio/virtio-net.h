@@ -100,6 +100,7 @@ struct virtio_net {
 	struct vring tx_vr;
 	u32 base;	// transport base address
 	u32 qsize;	// queue0 size
+    volatile u16 tx_done;	// interrupt-mode tx completion flag
     u16 rx_used_idx;
 	u16 rx_avail_idx;
 	u16 tx_used_idx;
@@ -109,6 +110,7 @@ struct virtio_net {
 int virtio_net_init(u32 base);
 void virtio_net_cfg(u32 base);
 int virtio_net_tx(u8 *buf, int buf_len);
+int virtio_net_tx_poll(u8 *buf, int buf_len);
 int virtio_net_rx(u8 *buf);
 int virtio_net_intr(int irq);
 int virtio_net_close(void);

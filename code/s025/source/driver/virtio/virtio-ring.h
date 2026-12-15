@@ -56,5 +56,11 @@ u32 virtio_vring_size(u32 qsize);
 int virtio_vring_init(struct vring *vr, u8 *buf, u32 buf_len, u32 qsize, int qid);
 void virtio_vring_fill_desc(struct vring_desc *desc, u64 addr, u32 len, u16 flags, u16 next);
 void virtio_vring_add_avail(struct vring_avail *avail, u16 idx, u32 qsize);
+/*
+ * Ask the device to raise (enable != 0) or suppress (enable == 0) the used
+ * ring interrupt. The polling paths set VRING_AVAIL_F_NO_INTERRUPT so a
+ * request they reap themselves is not signalled.
+ */
+void virtio_vring_set_interrupt(struct vring *vr, int enable);
 
 #endif /* VIRTIO_RING_H_ */

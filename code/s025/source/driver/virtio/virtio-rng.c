@@ -1,4 +1,6 @@
 #include "riscv.h"
+#include "riscv32.h"
+#include "aplic.h"
 #include "virtio.h"
 #include "virtio-ring.h"
 #include "virtio-mmio.h"
@@ -19,6 +21,8 @@ static int virtio_rng_setup(void)
     u32 base = rng->base;
 
     // drop any bookkeeping left over from a previous (possibly wedged) run
+    rng->done = 0;
+    rng->irq_count = 0;
     rng->used_idx = 0;
     rng->avail_idx = 0;
 
@@ -96,6 +100,10 @@ static int virtio_rng_setup(void)
     status |= VIRTIO_STAT_DRIVER_OK;
     virtio_mmio_set_status(base, status);
 
+    rng->done = 0;
+    set_ext_handler(virtio_rng_intr, APLIC_VIRTIO0_IRQ);
+    aplic_enable(APLIC_VIRTIO0_IRQ);
+
     printf("status:0x%02x\n", virtio_mmio_get_status(base));
 
     return 0;
@@ -106,9 +114,14 @@ static void virtio_rng_abort(void)
     struct virtio_rng *rng = &gs_virtio_rng;
 
     // leave the device in a clean, reset state instead of half-configured
+    aplic_disable(APLIC_VIRTIO0_IRQ);
+    set_ext_handler(NULL, APLIC_VIRTIO0_IRQ);
+
     virtio_mmio_set_status(rng->base, VIRTIO_STAT_FAILED);
     virtio_mmio_reset_device(rng->base);
 
+    rng->done = 0;
+    rng->irq_count = 0;
     rng->used_idx = 0;
     rng->avail_idx = 0;
 }
@@ -134,36 +147,51 @@ int virtio_rng_init(u32 base)
     return r;
 }
 
-int virtio_rng_read(u8 *buf, int len)
+/*
+ * Submit one buffer to the device; completion is handled by the caller so
+ * the interrupt and polling variants can share the submission path.
+ */
+static int virtio_rng_submit(u8 *buf, int len, int suppress_irq, int *idx0)
 {
-    int qnum = 0;
     struct virtio_rng *rng = &gs_virtio_rng;
 
     if (!buf || len <= 0 || rng->qsize == 0) {
         return -1;
     }
 
-    int idx = rng->avail_idx++ % rng->vr.size;
+    // polling reaps the used entry itself, so tell the device to stay quiet
+    virtio_vring_set_interrupt(&rng->vr, !suppress_irq);
 
-    //printf("buf: %p, len: %d\n", buf, len);
-    //printf("idx: %d, avail: %d, used_idx: %d, used->idx: %d\n",
-    //    idx, rng->vr.avail->idx, rng->used_idx, rng->vr.used->idx);
+    int idx = rng->avail_idx++ % rng->vr.size;
 
     // fill descriptor: rng buf
     virtio_vring_fill_desc(rng->vr.desc + idx, (u32)buf, len,
             VRING_DESC_F_WRITE, 0);
 
     virtio_vring_add_avail(rng->vr.avail, idx, rng->vr.size);
-    virtio_mmio_set_notify(rng->base, qnum);
+    virtio_mmio_set_notify(rng->base, 0);
 
-    //disable_irq();
-    //printf("virtio_rng_read waiting, b: %p ...\n", buf);
-    //enable_irq();
-    volatile u16 *pt_used_idx = &rng->used_idx;
-    volatile u16 *pt_idx = &rng->vr.used->idx;
+    *idx0 = idx;
+    return 0;
+}
+
+/*
+ * Interrupt driven variant: virtio_rng_intr() acknowledges the device and
+ * sets rng->done, the reader then reaps the used entry.
+ */
+int virtio_rng_read(u8 *buf, int len)
+{
+    struct virtio_rng *rng = &gs_virtio_rng;
+    int idx0;
+
+    rng->done = 0;
+    if (virtio_rng_submit(buf, len, 0, &idx0)) {
+        return -1;
+    }
+
     // wait cmd done, with timeout to avoid hanging forever
     u32 start = rdtime();
-    while (*pt_used_idx == *pt_idx) {
+    while (!rng->done) {
         if (rdtime() - start > VIRTIO_TIMEOUT_TICKS) {
             // The device may still own the descriptor. Reset it and rebuild
             // the queue so the next call starts from a consistent state.
@@ -174,9 +202,63 @@ int virtio_rng_read(u8 *buf, int len)
             return -1;
         }
     }
-    //printf("virtio_rng_read done, b: %p\n", buf);
 
+    dsb();
     int rlen = rng->vr.used->ring[rng->used_idx % rng->vr.size].len;
     rng->used_idx += 1;
     return rlen;
+}
+
+/*
+ * Polling variant: spin directly on the used ring. The ISR only sets
+ * rng->done and never touches used_idx, so both variants can coexist.
+ */
+int virtio_rng_read_poll(u8 *buf, int len)
+{
+    struct virtio_rng *rng = &gs_virtio_rng;
+    int idx0;
+
+    if (virtio_rng_submit(buf, len, 1, &idx0)) {
+        return -1;
+    }
+
+    // the device writes used->idx behind our back: force a re-read
+    volatile u16 *pusr_idx = &rng->vr.used->idx;
+
+    u32 start = rdtime();
+    while (rng->used_idx == *pusr_idx) {
+        if (rdtime() - start > VIRTIO_TIMEOUT_TICKS) {
+            printf("virtio_rng_read_poll: timeout, resetting device\n");
+            if (virtio_rng_setup()) {
+                virtio_rng_abort();
+            }
+            return -1;
+        }
+    }
+
+    dsb();
+    int rlen = rng->vr.used->ring[rng->used_idx % rng->vr.size].len;
+    rng->used_idx += 1;
+    return rlen;
+}
+
+int virtio_rng_intr(int irq)
+{
+    struct virtio_rng *rng = &gs_virtio_rng;
+
+    (void)irq;
+    virtio_mmio_set_ack(rng->base);
+    dsb();
+
+    // only wake a waiter when there really is a completed request
+    if (rng->used_idx != rng->vr.used->idx) {
+        rng->done = 1;
+        rng->irq_count += 1;
+    }
+    return 0;
+}
+
+u32 virtio_rng_irq_count(void)
+{
+    return gs_virtio_rng.irq_count;
 }

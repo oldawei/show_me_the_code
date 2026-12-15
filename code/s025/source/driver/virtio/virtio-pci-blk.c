@@ -50,11 +50,10 @@ static int virtio_pci_blk_setup(void)
     struct virtio_blk *blk = &gs_virtio_blk;
 
     // drop any bookkeeping left over from a previous (possibly wedged) run
+    blk->done = 0;
+    blk->irq_count = 0;
     blk->used_idx = 0;
     blk->avail_idx = 0;
-    for (int i = 0; i < BLK_QSIZE; ++i) {
-        blk->info[i] = NULL;
-    }
 
     // reset device
     virtio_pci_set_status(hw, 0);
@@ -146,11 +145,10 @@ static void virtio_pci_blk_abort(void)
     virtio_pci_set_status(&gs_virtio_blk_hw, VIRTIO_STAT_FAILED);
     virtio_pci_set_status(&gs_virtio_blk_hw, 0);
 
+    blk->done = 0;
+    blk->irq_count = 0;
     blk->used_idx = 0;
     blk->avail_idx = 0;
-    for (int i = 0; i < BLK_QSIZE; ++i) {
-        blk->info[i] = NULL;
-    }
 }
 
 int virtio_pci_blk_init(void)
@@ -191,7 +189,11 @@ void virtio_pci_blk_cfg(void)
     printf("blk_size: %d\n", cfg->blk_size);
 }
 
-int virtio_pci_blk_rw(struct blk_buf *b)
+/*
+ * Build and submit one request; completion handling is shared by both wait
+ * flavours and lives in virtio_pci_blk_complete().
+ */
+static int virtio_pci_blk_submit(struct blk_buf *b, int suppress_irq, int *idx0)
 {
     int idx[3];
     int qnum = 0;
@@ -211,6 +213,9 @@ int virtio_pci_blk_rw(struct blk_buf *b)
         printf("virtio_blk_rw: invalid addr/len!\n");
         return -1;
     }
+
+    // polling reaps the used entry itself, so tell the device to stay quiet
+    virtio_vring_set_interrupt(&blk->vr, !suppress_irq);
 
     for (int i = 0; i < 3; ++i) {
         idx[i] = blk->avail_idx++ % blk->vr.size;
@@ -234,71 +239,110 @@ int virtio_pci_blk_rw(struct blk_buf *b)
     virtio_vring_fill_desc(blk->vr.desc + idx[2], (u32)&blk->status[idx[0]], 1,
             VRING_DESC_F_WRITE, 0);
 
-    // set blk flag
-    b->flag = 1;
-    blk->info[idx[0]] = b;
-
     virtio_vring_add_avail(blk->vr.avail, idx[0], blk->vr.size);
     virtio_pci_set_queue_notify(&gs_virtio_blk_hw, qnum);
 
-    //disable_irq();
-    //printf("virtio_blk_rw waiting, b: %p ...\n", b);
-    //enable_irq();
-    volatile u16 *pflag = &b->flag;
+    *idx0 = idx[0];
+    return 0;
+}
+
+static int virtio_pci_blk_complete(int idx0)
+{
+    struct virtio_blk *blk = &gs_virtio_blk;
+
+    dsb();
+    if (blk->used_idx == blk->vr.used->idx) {
+        return -1;  // spurious wake-up
+    }
+
+    int id = blk->vr.used->ring[blk->used_idx % blk->vr.size].id;
+    blk->used_idx += 1;
+    dsb();
+
+    if (id != idx0) {
+        printf("virtio_pci_blk: unexpected id %d (want %d)\n", id, idx0);
+        return -1;
+    }
+    if (blk->status[idx0] != 0) {
+        printf("virtio_pci_blk: status %d\n", blk->status[idx0]);
+        return -1;
+    }
+    return 0;
+}
+
+/* Interrupt driven variant: virtio_pci_blk_intr() sets blk->done. */
+int virtio_pci_blk_rw(struct blk_buf *b)
+{
+    struct virtio_blk *blk = &gs_virtio_blk;
+    int idx0;
+
+    blk->done = 0;
+    if (virtio_pci_blk_submit(b, 0, &idx0)) {
+        return -1;
+    }
+
     // wait cmd done, with timeout to avoid hanging forever
     u32 start = rdtime();
-    while (*pflag == 1) {
+    while (!blk->done) {
         if (rdtime() - start > VIRTIO_TIMEOUT_TICKS) {
             // The descriptor is still owned by the device. Reset it and
-            // rebuild the queue so a late completion can never touch this
-            // (about to die) call frame through blk->info[].
+            // rebuild the queue so a late completion cannot disturb the
+            // next request.
             printf("virtio_pci_blk_rw: timeout, resetting device\n");
-            b->flag = 0;
             if (virtio_pci_blk_setup()) {
                 virtio_pci_blk_abort();
             }
             return -1;
         }
     }
-    blk->info[idx[0]] = NULL;
-    //printf("virtio_blk_rw done, b->flag: %d\n", b->flag);
-    return 0;
+    return virtio_pci_blk_complete(idx0);
+}
+
+/* Polling variant: spin directly on the used ring. */
+int virtio_pci_blk_rw_poll(struct blk_buf *b)
+{
+    struct virtio_blk *blk = &gs_virtio_blk;
+    int idx0;
+
+    if (virtio_pci_blk_submit(b, 1, &idx0)) {
+        return -1;
+    }
+
+    // the device writes used->idx behind our back: force a re-read
+    volatile u16 *pusr_idx = &blk->vr.used->idx;
+
+    u32 start = rdtime();
+    while (blk->used_idx == *pusr_idx) {
+        if (rdtime() - start > VIRTIO_TIMEOUT_TICKS) {
+            printf("virtio_pci_blk_rw_poll: timeout, resetting device\n");
+            if (virtio_pci_blk_setup()) {
+                virtio_pci_blk_abort();
+            }
+            return -1;
+        }
+    }
+    return virtio_pci_blk_complete(idx0);
 }
 
 int virtio_pci_blk_cfg_isr(int irq)
 {
-    printf("virtio-blk cfg: %d\n", irq);
+    (void)irq;
     return 0;
 }
 
 int virtio_pci_blk_intr(int irq)
 {
     struct virtio_blk *blk = &gs_virtio_blk;
-    // printf("virtio-blk isr: %d\n", irq);
 
+    (void)irq;
+    (void)virtio_pci_clear_isr(&gs_virtio_blk_hw);
     dsb();
-    while (blk->used_idx != blk->vr.used->idx) {
-        int id = blk->vr.used->ring[blk->used_idx % blk->vr.size].id;
-        blk->used_idx += 1;
-        if (id < 0 || id >= (int)blk->vr.size) {
-            printf("virtio_pci_blk_intr: bad id %d\n", id);
-            continue;
-        }
-        //printf("virtio_blk_intr id: %d, status: 0x%02x\n", id, blk->status[id]);
-        if (blk->status[id] != 0) {
-            printf("virtio_pci_blk_intr status: %d\n", blk->status[id]);
-        }
 
-        struct blk_buf *b = blk->info[id];
-        blk->info[id] = NULL;
-        //printf("virtio_blk_intr b: %p\n", b);
-        // a timed-out request is detached by the reset path, so b may be
-        // NULL here; never dereference it unconditionally.
-        if (b) {
-            b->flag = 0;   // blk is done
-        }
-        dsb();
-        //printf("virtio_blk_intr b->flag: %d\n", b->flag);
+    // only wake a waiter when there really is a completed request; the
+    // waiter reaps the used entry itself
+    if (blk->used_idx != blk->vr.used->idx) {
+        blk->done = 1;
+        blk->irq_count += 1;
     }
     return 0;
 }
@@ -315,11 +359,15 @@ int virtio_pci_blk_close(void)
     // reset device
     virtio_pci_set_status(&gs_virtio_blk_hw, 0);
 
+    blk->done = 0;
+    blk->irq_count = 0;
     blk->used_idx = 0;
     blk->avail_idx = 0;
-    for (int i = 0; i < BLK_QSIZE; ++i) {
-        blk->info[i] = NULL;
-    }
 
     return 0;
+}
+
+u32 virtio_pci_blk_irq_count(void)
+{
+    return gs_virtio_blk.irq_count;
 }

@@ -83,3 +83,16 @@ void virtio_vring_add_avail(struct vring_avail *avail, u16 idx, u32 qsize)
     pt->idx += 1; // not % NUM ...
 	dsb();
 }
+
+void virtio_vring_set_interrupt(struct vring *vr, int enable)
+{
+    volatile struct vring_avail *avail = (volatile struct vring_avail *)vr->avail;
+
+    if (enable) {
+        avail->flags &= ~VRING_AVAIL_F_NO_INTERRUPT;
+    } else {
+        avail->flags |= VRING_AVAIL_F_NO_INTERRUPT;
+    }
+    // the device must see the new flags before it looks at the new index
+    dsb();
+}
