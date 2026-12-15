@@ -8,6 +8,7 @@
 
 struct virtio_rng {
     struct vring vr;
+	u32 base;	// transport base address
 	u32 qsize;	// queue0 size
     u16 used_idx;
 	u16 avail_idx;

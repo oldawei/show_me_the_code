@@ -11,37 +11,37 @@ static u8 gs_net_rbuf[3*4096] __attribute__((aligned(4096))) = { 0 };
 static u8 gs_net_tbuf[3*4096] __attribute__((aligned(4096))) = { 0 };
 static struct virtio_net gs_virtio_net = { 0 };
 
-int virtio_net_init(u32 base)
+/*
+ * Bring the transport, feature negotiation and both queues back to a working
+ * state. Called both from virtio_net_init() and, after a device reset, from
+ * virtio_net_tx() when a request times out.
+ */
+static int virtio_net_setup(void)
 {
-    virtio_mmio_init(base);
+    struct virtio_net *net = &gs_virtio_net;
+    u32 base = net->base;
 
-    if (virtio_mmio_read_reg(VIRTIO_MMIO_MAGIC_VALUE) != 0x74726976 ||
-        virtio_mmio_read_reg(VIRTIO_MMIO_VERSION) != 2 ||
-        virtio_mmio_read_reg(VIRTIO_MMIO_DEVICE_ID) != 1 ||
-        virtio_mmio_read_reg(VIRTIO_MMIO_VENDOR_ID) != 0x554d4551) {
-        printf("could not find virtio net\n");
-        printf("0x%08x\n", virtio_mmio_read_reg(VIRTIO_MMIO_MAGIC_VALUE));
-        printf("0x%08x\n", virtio_mmio_read_reg(VIRTIO_MMIO_VERSION));
-        printf("0x%08x\n", virtio_mmio_read_reg(VIRTIO_MMIO_DEVICE_ID));
-        printf("0x%08x\n", virtio_mmio_read_reg(VIRTIO_MMIO_VENDOR_ID));
-        return -1;
-    }
+    // drop any bookkeeping left over from a previous (possibly wedged) run
+    net->rx_used_idx = 0;
+    net->rx_avail_idx = 0;
+    net->tx_used_idx = 0;
+    net->tx_avail_idx = 0;
 
     // reset device
-    virtio_mmio_reset_device();
+    virtio_mmio_reset_device(base);
 
     u32 status = 0;
     // set ACKNOWLEDGE status bit
     status |= VIRTIO_STAT_ACKNOWLEDGE;
-    virtio_mmio_set_status(status);
+    virtio_mmio_set_status(base, status);
 
     // set DRIVER status bit
     status |= VIRTIO_STAT_DRIVER;
-    virtio_mmio_set_status(status);
+    virtio_mmio_set_status(base, status);
 
     // negotiate features: build a driver-supported mask (bit indices!) and
     // only accept bits the device actually offers.
-    u64 device_features = virtio_mmio_get_host_features();
+    u64 device_features = virtio_mmio_get_host_features(base);
     printf("device features: 0x%016llx\n", device_features);
     u64 features = (1ULL << VIRTIO_NET_F_MTU) |
                    (1ULL << VIRTIO_NET_F_MAC) |
@@ -53,16 +53,16 @@ int virtio_net_init(u32 base)
         return -6;
     }
     printf("driver features: 0x%016llx\n", features);
-    virtio_mmio_set_guest_features(features);
+    virtio_mmio_set_guest_features(base, features);
 
     // tell device that feature negotiation is complete.
     status |= VIRTIO_STAT_FEATURES_OK;
-    virtio_mmio_set_status(status);
+    virtio_mmio_set_status(base, status);
 
     // re-read status to ensure FEATURES_OK is set.
-    status = virtio_mmio_get_status();
+    status = virtio_mmio_get_status(base);
     if(!(status & VIRTIO_STAT_FEATURES_OK)) {
-        printf("virtio disk FEATURES_OK unset");
+        printf("virtio net FEATURES_OK unset");
         return -2;
     }
 
@@ -70,63 +70,82 @@ int virtio_net_init(u32 base)
     int qnum = 0;
     int qsize = NET_QSIZE;
     // ensure queue 0 is not in use.
-    if (virtio_mmio_get_queue_ready(qnum)) {
-        printf("virtio disk should not be ready");
+    if (virtio_mmio_get_queue_ready(base, qnum)) {
+        printf("virtio net should not be ready");
         return -3;
     }
 
     // check maximum queue size.
-    u32 max = virtio_mmio_get_queue_size(qnum);
+    u32 max = virtio_mmio_get_queue_size(base, qnum);
     if(max == 0){
-        printf("virtio disk has no queue 0");
+        printf("virtio net has no queue 0");
         return -4;
     }
     if(max < qsize){
-        printf("virtio disk max queue too short");
+        printf("virtio net max queue too short");
         return -5;
     }
     printf("queue_0 max size: %d\n", max);
-    gs_virtio_net.qsize = qsize;
+    net->qsize = qsize;
 
-    int r = virtio_vring_init(&gs_virtio_net.rx_vr, gs_net_rbuf, sizeof(gs_net_rbuf), qsize, qnum);
+    int r = virtio_vring_init(&net->rx_vr, gs_net_rbuf, sizeof(gs_net_rbuf), qsize, qnum);
     if (r) {
         printf("virtio_vring_init failed1: %d\n", r);
         return r;
     }
 
-    r = virtio_vring_init(&gs_virtio_net.tx_vr, gs_net_tbuf, sizeof(gs_net_tbuf), qsize, qnum + 1);
+    r = virtio_vring_init(&net->tx_vr, gs_net_tbuf, sizeof(gs_net_tbuf), qsize, qnum + 1);
     if (r) {
         printf("virtio_vring_init failed2: %d\n", r);
         return r;
     }
 
-    struct virtio_net *net = &gs_virtio_net;
     for (int i = 0; i < qsize; i++) {
         virtio_vring_fill_desc(net->rx_vr.desc + i, (u32)&net->rx_pkt[i],
                 sizeof(struct virtio_net_rxpkt), VRING_DESC_F_WRITE, 0);
-        virtio_vring_add_avail(net->rx_vr.avail, i, NET_QSIZE);
+        virtio_vring_add_avail(net->rx_vr.avail, i, qsize);
     }
 
     // set queue size.
-    virtio_mmio_set_queue_size(qnum, qsize);
-    virtio_mmio_set_queue_size(qnum + 1, qsize);
+    virtio_mmio_set_queue_size(base, qnum, qsize);
+    virtio_mmio_set_queue_size(base, qnum + 1, qsize);
     // write physical addresses.
-    virtio_mmio_set_queue_addr(qnum, &gs_virtio_net.rx_vr);
-    virtio_mmio_set_queue_addr(qnum + 1, &gs_virtio_net.tx_vr);
+    virtio_mmio_set_queue_addr(base, qnum, &net->rx_vr);
+    virtio_mmio_set_queue_addr(base, qnum + 1, &net->tx_vr);
     // queue is ready.
-    virtio_mmio_set_queue_ready(qnum);
-    virtio_mmio_set_queue_ready(qnum + 1);
+    virtio_mmio_set_queue_ready(base, qnum);
+    virtio_mmio_set_queue_ready(base, qnum + 1);
 
     // tell device we're completely ready.
     status |= VIRTIO_STAT_DRIVER_OK;
-    virtio_mmio_set_status(status);
+    virtio_mmio_set_status(base, status);
 
     // notify only after DRIVER_OK
-    virtio_mmio_set_notify(qnum); // rx queue
+    virtio_mmio_set_notify(base, qnum); // rx queue
 
     virtio_net_cfg(base + VIRTIO_MMIO_CONFIG);
     aplic_enable(APLIC_VIRTIO2_IRQ);
     return 0;
+}
+
+int virtio_net_init(u32 base)
+{
+    virtio_mmio_init(base);
+
+    if (virtio_mmio_read_reg(base, VIRTIO_MMIO_MAGIC_VALUE) != 0x74726976 ||
+        virtio_mmio_read_reg(base, VIRTIO_MMIO_VERSION) != 2 ||
+        virtio_mmio_read_reg(base, VIRTIO_MMIO_DEVICE_ID) != 1 ||
+        virtio_mmio_read_reg(base, VIRTIO_MMIO_VENDOR_ID) != 0x554d4551) {
+        printf("could not find virtio net\n");
+        printf("0x%08x\n", virtio_mmio_read_reg(base, VIRTIO_MMIO_MAGIC_VALUE));
+        printf("0x%08x\n", virtio_mmio_read_reg(base, VIRTIO_MMIO_VERSION));
+        printf("0x%08x\n", virtio_mmio_read_reg(base, VIRTIO_MMIO_DEVICE_ID));
+        printf("0x%08x\n", virtio_mmio_read_reg(base, VIRTIO_MMIO_VENDOR_ID));
+        return -1;
+    }
+
+    gs_virtio_net.base = base;
+    return virtio_net_setup();
 }
 
 void virtio_net_cfg(u32 cfg_addr)
@@ -170,7 +189,7 @@ int virtio_net_tx(u8 *buf, int buf_len)
             0, 0);
 
     virtio_vring_add_avail(net->tx_vr.avail, idx[0], net->tx_vr.size);
-    virtio_mmio_set_notify(qnum);
+    virtio_mmio_set_notify(net->base, qnum);
 
     //disable_irq();
     //printf("virtio_rng_read waiting, b: %p ...\n", buf);
@@ -181,7 +200,11 @@ int virtio_net_tx(u8 *buf, int buf_len)
     u32 start = rdtime();
     while (*pt_used_idx == *pt_idx) {
         if (rdtime() - start > VIRTIO_TIMEOUT_TICKS) {
-            printf("virtio_net_tx: timeout\n");
+            // The device may still own the descriptor (and buf). Reset it
+            // and rebuild both queues; otherwise tx_used_idx and the used
+            // ring fall out of step and the next call reads a stale entry.
+            printf("virtio_net_tx: timeout, resetting device\n");
+            virtio_net_setup();
             return -1;
         }
     }
@@ -215,6 +238,10 @@ int virtio_net_rx(u8 *buf)
     printf("rx idx: %d\n", nn);
 
     int idx = net->rx_vr.used->ring[nn].id;
+    if (idx < 0 || idx >= (int)net->rx_vr.size) {
+        printf("virtio_net_rx: bad id %d\n", idx);
+        return 0;
+    }
     int rlen = (int)net->rx_vr.used->ring[nn].len - (int)sizeof(struct virtio_net_txhdr);
     if (rlen < 0) {
         rlen = 0;
@@ -231,7 +258,7 @@ int virtio_net_rx(u8 *buf)
     printf("\n");
 
     virtio_vring_add_avail(net->rx_vr.avail, idx, net->rx_vr.size);
-    virtio_mmio_set_notify(qnum);
+    virtio_mmio_set_notify(net->base, qnum);
 
     return rlen;
 }
@@ -241,7 +268,7 @@ int virtio_net_intr(void)
     u8 buf[VIRTIO_NET_PKT_LEN] = { 0 };
     struct virtio_net *net = &gs_virtio_net;
 
-    virtio_mmio_set_ack();
+    virtio_mmio_set_ack(net->base);
     while (net->rx_used_idx != net->rx_vr.used->idx) {
         virtio_net_rx(buf);
         // todo: send pkt to tcp/ip stack
@@ -253,9 +280,9 @@ int virtio_net_intr(void)
 int virtio_net_close(void)
 {
     /* Quiesce device */
-    virtio_mmio_set_status(VIRTIO_STAT_FAILED);
+    virtio_mmio_set_status(gs_virtio_net.base, VIRTIO_STAT_FAILED);
     // reset device
-    virtio_mmio_reset_device();
+    virtio_mmio_reset_device(gs_virtio_net.base);
 
     return 0;
 }

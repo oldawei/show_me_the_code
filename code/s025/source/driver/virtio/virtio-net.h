@@ -98,6 +98,7 @@ struct virtio_net {
 	struct virtio_net_txhdr tx_hdr[NET_QSIZE];
     struct vring rx_vr;
 	struct vring tx_vr;
+	u32 base;	// transport base address
 	u32 qsize;	// queue0 size
     u16 rx_used_idx;
 	u16 rx_avail_idx;

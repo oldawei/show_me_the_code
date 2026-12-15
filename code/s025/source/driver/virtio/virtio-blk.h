@@ -69,6 +69,7 @@ struct virtio_blk {
     // one-for-one with descriptors, for convenience.
     struct virtio_blk_req ops[BLK_QSIZE];
     struct vring vr;
+	u32 base;	// transport base address
 	u64 capacity;	// device capacity in 512-byte sectors
 	u32 qsize;	// queue0 size
     u16 used_idx;

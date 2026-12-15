@@ -8,32 +8,34 @@
 static u8 gs_rng_buf[3*4096] __attribute__((aligned(4096))) = { 0 };
 static struct virtio_rng gs_virtio_rng = { 0 };
 
-int virtio_rng_init(u32 base)
+/*
+ * Bring the transport, feature negotiation and queue 0 back to a working
+ * state. Called both from virtio_rng_init() and, after a device reset, from
+ * virtio_rng_read() when a request times out.
+ */
+static int virtio_rng_setup(void)
 {
-    virtio_mmio_init(base);
+    struct virtio_rng *rng = &gs_virtio_rng;
+    u32 base = rng->base;
 
-    if (virtio_mmio_read_reg(VIRTIO_MMIO_MAGIC_VALUE) != 0x74726976 ||
-        virtio_mmio_read_reg(VIRTIO_MMIO_VERSION) != 2 ||
-        virtio_mmio_read_reg(VIRTIO_MMIO_DEVICE_ID) != 4 ||
-        virtio_mmio_read_reg(VIRTIO_MMIO_VENDOR_ID) != 0x554d4551) {
-        printf("could not find virtio entropy\n");
-        return -1;
-    }
+    // drop any bookkeeping left over from a previous (possibly wedged) run
+    rng->used_idx = 0;
+    rng->avail_idx = 0;
 
     // reset device
-    virtio_mmio_reset_device();
+    virtio_mmio_reset_device(base);
 
     u32 status = 0;
     // set ACKNOWLEDGE status bit
     status |= VIRTIO_STAT_ACKNOWLEDGE;
-    virtio_mmio_set_status(status);
+    virtio_mmio_set_status(base, status);
 
     // set DRIVER status bit
     status |= VIRTIO_STAT_DRIVER;
-    virtio_mmio_set_status(status);
+    virtio_mmio_set_status(base, status);
 
     // negotiate features: only accept what this driver actually implements.
-    u64 device_features = virtio_mmio_get_host_features();
+    u64 device_features = virtio_mmio_get_host_features(base);
     printf("device features: 0x%016llx\n", device_features);
     u64 features = (1ULL << VIRTIO_F_VERSION_1);
     features &= device_features;
@@ -42,14 +44,14 @@ int virtio_rng_init(u32 base)
         return -6;
     }
     printf("driver features: 0x%016llx\n", features);
-    virtio_mmio_set_guest_features(features);
+    virtio_mmio_set_guest_features(base, features);
 
     // tell device that feature negotiation is complete.
     status |= VIRTIO_STAT_FEATURES_OK;
-    virtio_mmio_set_status(status);
+    virtio_mmio_set_status(base, status);
 
     // re-read status to ensure FEATURES_OK is set.
-    status = virtio_mmio_get_status();
+    status = virtio_mmio_get_status(base);
     if(!(status & VIRTIO_STAT_FEATURES_OK)) {
         printf("virtio entropy FEATURES_OK unset");
         return -2;
@@ -59,13 +61,13 @@ int virtio_rng_init(u32 base)
     int qnum = 0;
     int qsize = RNG_QSIZE;
     // ensure queue 0 is not in use.
-    if (virtio_mmio_get_queue_ready(qnum)) {
+    if (virtio_mmio_get_queue_ready(base, qnum)) {
         printf("virtio entropy should not be ready");
         return -3;
     }
 
     // check maximum queue size.
-    u32 max = virtio_mmio_get_queue_size(qnum);
+    u32 max = virtio_mmio_get_queue_size(base, qnum);
     if(max == 0){
         printf("virtio entropy has no queue 0");
         return -4;
@@ -75,35 +77,51 @@ int virtio_rng_init(u32 base)
         return -5;
     }
     printf("queue_0 max size: %d\n", max);
-    gs_virtio_rng.qsize = qsize;
+    rng->qsize = qsize;
 
-    int r = virtio_vring_init(&gs_virtio_rng.vr, gs_rng_buf, sizeof(gs_rng_buf), qsize, qnum);
+    int r = virtio_vring_init(&rng->vr, gs_rng_buf, sizeof(gs_rng_buf), qsize, qnum);
     if (r) {
         printf("virtio_vring_init failed: %d\n", r);
         return r;
     }
 
     // set queue size.
-    virtio_mmio_set_queue_size(qnum, qsize);
+    virtio_mmio_set_queue_size(base, qnum, qsize);
     // write physical addresses.
-    virtio_mmio_set_queue_addr(qnum, &gs_virtio_rng.vr);
+    virtio_mmio_set_queue_addr(base, qnum, &rng->vr);
     // queue is ready.
-    virtio_mmio_set_queue_ready(qnum);
+    virtio_mmio_set_queue_ready(base, qnum);
 
     // tell device we're completely ready.
     status |= VIRTIO_STAT_DRIVER_OK;
-    virtio_mmio_set_status(status);
+    virtio_mmio_set_status(base, status);
 
-    printf("status:0x%02x\n", virtio_mmio_get_status());
+    printf("status:0x%02x\n", virtio_mmio_get_status(base));
 
     return 0;
+}
+
+int virtio_rng_init(u32 base)
+{
+    virtio_mmio_init(base);
+
+    if (virtio_mmio_read_reg(base, VIRTIO_MMIO_MAGIC_VALUE) != 0x74726976 ||
+        virtio_mmio_read_reg(base, VIRTIO_MMIO_VERSION) != 2 ||
+        virtio_mmio_read_reg(base, VIRTIO_MMIO_DEVICE_ID) != 4 ||
+        virtio_mmio_read_reg(base, VIRTIO_MMIO_VENDOR_ID) != 0x554d4551) {
+        printf("could not find virtio entropy\n");
+        return -1;
+    }
+
+    gs_virtio_rng.base = base;
+    return virtio_rng_setup();
 }
 
 int virtio_rng_read(u8 *buf, int len)
 {
     int qnum = 0;
     struct virtio_rng *rng = &gs_virtio_rng;
-    int idx = rng->avail_idx++ % RNG_QSIZE;
+    int idx = rng->avail_idx++ % rng->vr.size;
 
     //printf("buf: %p, len: %d\n", buf, len);
     //printf("idx: %d, avail: %d, used_idx: %d, used->idx: %d\n",
@@ -113,8 +131,8 @@ int virtio_rng_read(u8 *buf, int len)
     virtio_vring_fill_desc(rng->vr.desc + idx, (u32)buf, len,
             VRING_DESC_F_WRITE, 0);
 
-    virtio_vring_add_avail(rng->vr.avail, idx, RNG_QSIZE);
-    virtio_mmio_set_notify(qnum);
+    virtio_vring_add_avail(rng->vr.avail, idx, rng->vr.size);
+    virtio_mmio_set_notify(rng->base, qnum);
 
     //disable_irq();
     //printf("virtio_rng_read waiting, b: %p ...\n", buf);
@@ -125,7 +143,10 @@ int virtio_rng_read(u8 *buf, int len)
     u32 start = rdtime();
     while (*pt_used_idx == *pt_idx) {
         if (rdtime() - start > VIRTIO_TIMEOUT_TICKS) {
-            printf("virtio_rng_read: timeout\n");
+            // The device may still own the descriptor. Reset it and rebuild
+            // the queue so the next call starts from a consistent state.
+            printf("virtio_rng_read: timeout, resetting device\n");
+            virtio_rng_setup();
             return -1;
         }
     }

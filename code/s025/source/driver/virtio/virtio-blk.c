@@ -9,34 +9,39 @@
 static u8 gs_blk_buf[3*4096] __attribute__((aligned(4096))) = { 0 };
 static struct virtio_blk gs_virtio_blk = { 0 };
 
-int virtio_blk_init(u32 base)
+/*
+ * Bring the transport, feature negotiation and queue 0 back to a working
+ * state. Called both from virtio_blk_init() and, after a device reset, from
+ * virtio_blk_rw() when a request times out.
+ */
+static int virtio_blk_setup(void)
 {
-    virtio_mmio_init(base);
+    struct virtio_blk *blk = &gs_virtio_blk;
+    u32 base = blk->base;
 
-    if (virtio_mmio_read_reg(VIRTIO_MMIO_MAGIC_VALUE) != 0x74726976 ||
-        virtio_mmio_read_reg(VIRTIO_MMIO_VERSION) != 2 ||
-        virtio_mmio_read_reg(VIRTIO_MMIO_DEVICE_ID) != 2 ||
-        virtio_mmio_read_reg(VIRTIO_MMIO_VENDOR_ID) != 0x554d4551) {
-        printf("could not find virtio blk\n");
-        return -1;
+    // drop any bookkeeping left over from a previous (possibly wedged) run
+    blk->used_idx = 0;
+    blk->avail_idx = 0;
+    for (int i = 0; i < BLK_QSIZE; ++i) {
+        blk->info[i] = NULL;
     }
 
     // reset device
-    virtio_mmio_reset_device();
+    virtio_mmio_reset_device(base);
 
     u32 status = 0;
     // set ACKNOWLEDGE status bit
     status |= VIRTIO_STAT_ACKNOWLEDGE;
-    virtio_mmio_set_status(status);
+    virtio_mmio_set_status(base, status);
 
     // set DRIVER status bit
     status |= VIRTIO_STAT_DRIVER;
-    virtio_mmio_set_status(status);
+    virtio_mmio_set_status(base, status);
 
     // negotiate features: only accept what this driver actually implements.
     // The driver implements basic read/write only, so VIRTIO_F_VERSION_1 is
     // the sole feature it can safely acknowledge.
-    u64 device_features = virtio_mmio_get_host_features();
+    u64 device_features = virtio_mmio_get_host_features(base);
     printf("device features: 0x%016llx\n", device_features);
     u64 features = (1ULL << VIRTIO_F_VERSION_1);
     features &= device_features;
@@ -45,14 +50,14 @@ int virtio_blk_init(u32 base)
         return -6;
     }
     printf("driver features: 0x%016llx\n", features);
-    virtio_mmio_set_guest_features(features);
+    virtio_mmio_set_guest_features(base, features);
 
     // tell device that feature negotiation is complete.
     status |= VIRTIO_STAT_FEATURES_OK;
-    virtio_mmio_set_status(status);
+    virtio_mmio_set_status(base, status);
 
     // re-read status to ensure FEATURES_OK is set.
-    status = virtio_mmio_get_status();
+    status = virtio_mmio_get_status(base);
     if(!(status & VIRTIO_STAT_FEATURES_OK)) {
         printf("virtio disk FEATURES_OK unset");
         return -2;
@@ -62,13 +67,13 @@ int virtio_blk_init(u32 base)
     int qnum = 0;
     int qsize = BLK_QSIZE;
     // ensure queue 0 is not in use.
-    if (virtio_mmio_get_queue_ready(qnum)) {
+    if (virtio_mmio_get_queue_ready(base, qnum)) {
         printf("virtio disk should not be ready");
         return -3;
     }
 
     // check maximum queue size.
-    u32 max = virtio_mmio_get_queue_size(qnum);
+    u32 max = virtio_mmio_get_queue_size(base, qnum);
     if(max == 0){
         printf("virtio disk has no queue 0");
         return -4;
@@ -78,28 +83,44 @@ int virtio_blk_init(u32 base)
         return -5;
     }
     printf("queue_0 max size: %d\n", max);
-    gs_virtio_blk.qsize = qsize;
+    blk->qsize = qsize;
 
-    int r = virtio_vring_init(&gs_virtio_blk.vr, gs_blk_buf, sizeof(gs_blk_buf), qsize, qnum);
+    int r = virtio_vring_init(&blk->vr, gs_blk_buf, sizeof(gs_blk_buf), qsize, qnum);
     if (r) {
         printf("virtio_vring_init failed: %d\n", r);
         return r;
     }
 
     // set queue size.
-    virtio_mmio_set_queue_size(qnum, qsize);
+    virtio_mmio_set_queue_size(base, qnum, qsize);
     // write physical addresses.
-    virtio_mmio_set_queue_addr(qnum, &gs_virtio_blk.vr);
+    virtio_mmio_set_queue_addr(base, qnum, &blk->vr);
     // queue is ready.
-    virtio_mmio_set_queue_ready(qnum);
+    virtio_mmio_set_queue_ready(base, qnum);
 
     // tell device we're completely ready.
     status |= VIRTIO_STAT_DRIVER_OK;
-    virtio_mmio_set_status(status);
+    virtio_mmio_set_status(base, status);
 
     virtio_blk_cfg(base + VIRTIO_MMIO_CONFIG);
     aplic_enable(APLIC_VIRTIO1_IRQ);
     return 0;
+}
+
+int virtio_blk_init(u32 base)
+{
+    virtio_mmio_init(base);
+
+    if (virtio_mmio_read_reg(base, VIRTIO_MMIO_MAGIC_VALUE) != 0x74726976 ||
+        virtio_mmio_read_reg(base, VIRTIO_MMIO_VERSION) != 2 ||
+        virtio_mmio_read_reg(base, VIRTIO_MMIO_DEVICE_ID) != 2 ||
+        virtio_mmio_read_reg(base, VIRTIO_MMIO_VENDOR_ID) != 0x554d4551) {
+        printf("could not find virtio blk\n");
+        return -1;
+    }
+
+    gs_virtio_blk.base = base;
+    return virtio_blk_setup();
 }
 
 void virtio_blk_cfg(u32 cfg_addr)
@@ -158,7 +179,7 @@ void virtio_blk_rw(struct blk_buf *b)
     blk->info[idx[0]] = b;
 
     virtio_vring_add_avail(blk->vr.avail, idx[0], blk->vr.size);
-    virtio_mmio_set_notify(qnum);
+    virtio_mmio_set_notify(blk->base, qnum);
 
     //disable_irq();
     //printf("virtio_blk_rw waiting, b: %p ...\n", b);
@@ -168,8 +189,13 @@ void virtio_blk_rw(struct blk_buf *b)
     u32 start = rdtime();
     while (*pflag == 1) {
         if (rdtime() - start > VIRTIO_TIMEOUT_TICKS) {
-            printf("virtio_blk_rw: timeout\n");
-            break;
+            // The descriptor is still owned by the device. Reset it and
+            // rebuild the queue so a late completion can never touch this
+            // (about to die) call frame through blk->info[].
+            printf("virtio_blk_rw: timeout, resetting device\n");
+            b->flag = 0;
+            virtio_blk_setup();
+            return;
         }
     }
     blk->info[idx[0]] = NULL;
@@ -181,22 +207,31 @@ void virtio_blk_intr(void)
     struct virtio_blk *blk = &gs_virtio_blk;
 
     //printf("virtio_blk_intr, used_idx %d, used->idx %d\n", blk->used_idx, blk->vr.used->idx);
-    virtio_mmio_set_ack();
+    virtio_mmio_set_ack(blk->base);
 
     // the device increments disk.used->idx when it
     // adds an entry to the used ring.
     dsb();
     while (blk->used_idx != blk->vr.used->idx) {
         int id = blk->vr.used->ring[blk->used_idx % blk->vr.size].id;
+        blk->used_idx += 1;
+        if (id < 0 || id >= (int)blk->vr.size) {
+            printf("virtio_blk_intr: bad id %d\n", id);
+            continue;
+        }
         //printf("virtio_blk_intr id: %d, status: 0x%02x\n", id, blk->status[id]);
         if (blk->status[id] != 0) {
             printf("virtio_blk_intr status: %d\n", blk->status[id]);
         }
 
         struct blk_buf *b = blk->info[id];
+        blk->info[id] = NULL;
         //printf("virtio_blk_intr b: %p\n", b);
-        b->flag = 0;   // blk is done
-        blk->used_idx += 1;
+        // a timed-out request is detached by the reset path, so b may be
+        // NULL here; never dereference it unconditionally.
+        if (b) {
+            b->flag = 0;   // blk is done
+        }
         dsb();
         //printf("virtio_blk_intr b->flag: %d\n", b->flag);
     }

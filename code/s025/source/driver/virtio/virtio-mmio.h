@@ -33,20 +33,25 @@
 #define	VIRTIO_MMIO_CONFIG	            0x100	/* requires version 2 */
 
 
+/*
+ * Every accessor takes the transport base address explicitly. There is more
+ * than one virtio-mmio device on the bus (rng/blk/net), so keeping a single
+ * global base here would make a late interrupt ack the wrong device.
+ */
 void virtio_mmio_init(u32 base);
-u32 virtio_mmio_read_reg(u32 addr);
-u8 virtio_mmio_read_reg8(u32 addr);
-u32 virtio_mmio_get_status(void);
-void virtio_mmio_set_status(u32 status);
-void virtio_mmio_reset_device(void);
-u64 virtio_mmio_get_host_features(void);
-void virtio_mmio_set_guest_features(u64 features);
-int virtio_mmio_get_queue_ready(int qnum);
-void virtio_mmio_set_queue_ready(int qnum);
-int virtio_mmio_get_queue_size(int qnum);
-void virtio_mmio_set_queue_size(int qnum, u32 qsize);
-void virtio_mmio_set_queue_addr(int qnum, struct vring *vr);
-void virtio_mmio_set_notify(int qnum);
-void virtio_mmio_set_ack(void);
+u32 virtio_mmio_read_reg(u32 base, u32 addr);
+u8 virtio_mmio_read_reg8(u32 base, u32 addr);
+u32 virtio_mmio_get_status(u32 base);
+void virtio_mmio_set_status(u32 base, u32 status);
+void virtio_mmio_reset_device(u32 base);
+u64 virtio_mmio_get_host_features(u32 base);
+void virtio_mmio_set_guest_features(u32 base, u64 features);
+int virtio_mmio_get_queue_ready(u32 base, int qnum);
+void virtio_mmio_set_queue_ready(u32 base, int qnum);
+int virtio_mmio_get_queue_size(u32 base, int qnum);
+void virtio_mmio_set_queue_size(u32 base, int qnum, u32 qsize);
+void virtio_mmio_set_queue_addr(u32 base, int qnum, struct vring *vr);
+void virtio_mmio_set_notify(u32 base, int qnum);
+void virtio_mmio_set_ack(u32 base);
 
 #endif /* VIRTIO_MMIO_H_ */

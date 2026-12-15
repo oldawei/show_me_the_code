@@ -20,37 +20,59 @@ static trap_handler_fn gs_net_msix_handler[] = {
     virtio_pci_net_tx_isr,
     NULL };
 
-int virtio_pci_net_init(void)
+/*
+ * Locate the PCI function and map its capability BARs. Runs once: doing this
+ * again for recovery would re-program the BARs and allocate a new MSI-X
+ * interrupt range every time.
+ */
+static int virtio_pci_net_probe(void)
 {
     u32 pci_base = pci_device_probe(0x1af4, 0x1000);
-	if (pci_base) {
-		int rc = virtio_pci_read_caps(&gs_virtio_net_hw, pci_base, gs_net_msix_handler,
-                sizeof(gs_net_msix_handler) / sizeof(gs_net_msix_handler[0]));
-		if (rc) {
-			printf("virtio-net-pci: read caps failed: %d\n", rc);
-			return rc;
-		}
-		virtio_pci_print_common_cfg(&gs_virtio_net_hw);
-	} else {
+    if (!pci_base) {
         printf("virtion-net-pci device not found!\n");
         return -1;
     }
 
+    int rc = virtio_pci_read_caps(&gs_virtio_net_hw, pci_base, gs_net_msix_handler,
+            sizeof(gs_net_msix_handler) / sizeof(gs_net_msix_handler[0]));
+    if (rc) {
+        printf("virtio-net-pci: read caps failed: %d\n", rc);
+        return rc;
+    }
+    virtio_pci_print_common_cfg(&gs_virtio_net_hw);
+    return 0;
+}
+
+/*
+ * Bring the device, feature negotiation and both queues back to a working
+ * state. Also used by virtio_pci_net_tx() to recover from a timed-out request.
+ */
+static int virtio_pci_net_setup(void)
+{
+    virtio_pci_hw_t *hw = &gs_virtio_net_hw;
+    struct virtio_net *net = &gs_virtio_net;
+
+    // drop any bookkeeping left over from a previous (possibly wedged) run
+    net->rx_used_idx = 0;
+    net->rx_avail_idx = 0;
+    net->tx_used_idx = 0;
+    net->tx_avail_idx = 0;
+
     // reset device
-    virtio_pci_set_status(&gs_virtio_net_hw, 0);
+    virtio_pci_set_status(hw, 0);
 
     u32 status = 0;
     // set ACKNOWLEDGE status bit
     status |= VIRTIO_STAT_ACKNOWLEDGE;
-    virtio_pci_set_status(&gs_virtio_net_hw, status);
+    virtio_pci_set_status(hw, status);
 
     // set DRIVER status bit
     status |= VIRTIO_STAT_DRIVER;
-    virtio_pci_set_status(&gs_virtio_net_hw, status);
+    virtio_pci_set_status(hw, status);
 
     // negotiate features: build a driver-supported mask (bit indices!) and
     // only accept bits the device actually offers.
-    u64 device_features = virtio_pci_get_device_features(&gs_virtio_net_hw);
+    u64 device_features = virtio_pci_get_device_features(hw);
     printf("device features: 0x%016llx\n", device_features);
     u64 features = (1ULL << VIRTIO_NET_F_MTU) |
                    (1ULL << VIRTIO_NET_F_MAC) |
@@ -62,14 +84,14 @@ int virtio_pci_net_init(void)
         return -6;
     }
     printf("driver features: 0x%016llx\n", features);
-    virtio_pci_set_driver_features(&gs_virtio_net_hw, features);
+    virtio_pci_set_driver_features(hw, features);
 
     // tell device that feature negotiation is complete.
     status |= VIRTIO_STAT_FEATURES_OK;
-    virtio_pci_set_status(&gs_virtio_net_hw, status);
+    virtio_pci_set_status(hw, status);
 
     // re-read status to ensure FEATURES_OK is set.
-    status = virtio_pci_get_status(&gs_virtio_net_hw);
+    status = virtio_pci_get_status(hw);
     if(!(status & VIRTIO_STAT_FEATURES_OK)) {
         printf("virtio net FEATURES_OK unset");
         return -2;
@@ -79,13 +101,13 @@ int virtio_pci_net_init(void)
     int qnum = 0;
     int qsize = NET_QSIZE;
     // ensure queue 0 is not in use.
-    if (virtio_pci_get_queue_enable(&gs_virtio_net_hw, qnum)) {
+    if (virtio_pci_get_queue_enable(hw, qnum)) {
         printf("virtio net should not be ready");
         return -3;
     }
 
     // check maximum queue size.
-    u32 max = virtio_pci_get_queue_size(&gs_virtio_net_hw, qnum);
+    u32 max = virtio_pci_get_queue_size(hw, qnum);
     if(max == 0){
         printf("virtio net has no queue 0");
         return -4;
@@ -95,52 +117,58 @@ int virtio_pci_net_init(void)
         return -5;
     }
     printf("queue_0 max size: %d\n", max);
-    gs_virtio_net.qsize = qsize;
+    net->qsize = qsize;
 
-    int r = virtio_vring_init(&gs_virtio_net.rx_vr, gs_net_rbuf, sizeof(gs_net_rbuf), qsize, qnum);
+    int r = virtio_vring_init(&net->rx_vr, gs_net_rbuf, sizeof(gs_net_rbuf), qsize, qnum);
     if (r) {
         printf("virtio_vring_init failed1: %d\n", r);
         return r;
     }
 
-    r = virtio_vring_init(&gs_virtio_net.tx_vr, gs_net_tbuf, sizeof(gs_net_tbuf), qsize, qnum + 1);
+    r = virtio_vring_init(&net->tx_vr, gs_net_tbuf, sizeof(gs_net_tbuf), qsize, qnum + 1);
     if (r) {
         printf("virtio_vring_init failed2: %d\n", r);
         return r;
     }
 
-    struct virtio_net *net = &gs_virtio_net;
     for (int i = 0; i < qsize; i++) {
         virtio_vring_fill_desc(net->rx_vr.desc + i, (u32)&net->rx_pkt[i],
                 sizeof(struct virtio_net_rxpkt), VRING_DESC_F_WRITE, 0);
-        virtio_vring_add_avail(net->rx_vr.avail, i, NET_QSIZE);
+        virtio_vring_add_avail(net->rx_vr.avail, i, qsize);
     }
 
     // set queue size.
-    virtio_pci_set_queue_size(&gs_virtio_net_hw, qnum, qsize);
-    virtio_pci_set_queue_size(&gs_virtio_net_hw, qnum + 1, qsize);
+    virtio_pci_set_queue_size(hw, qnum, qsize);
+    virtio_pci_set_queue_size(hw, qnum + 1, qsize);
     // enable msix
-    virtio_pci_set_config_msix(&gs_virtio_net_hw, 0);
-    //virtio_pci_disable_queue_msix(&gs_virtio_net_hw, qnum);
-    //virtio_pci_disable_queue_msix(&gs_virtio_net_hw, qnum + 1);
-    virtio_pci_set_queue_msix(&gs_virtio_net_hw, qnum, 1);
-    virtio_pci_set_queue_msix(&gs_virtio_net_hw, qnum + 1, 2);
+    virtio_pci_set_config_msix(hw, 0);
+    virtio_pci_set_queue_msix(hw, qnum, 1);
+    virtio_pci_set_queue_msix(hw, qnum + 1, 2);
     // write physical addresses.
-    virtio_pci_set_queue_addr(&gs_virtio_net_hw, qnum, &gs_virtio_net.rx_vr);
-    virtio_pci_set_queue_addr(&gs_virtio_net_hw, qnum + 1, &gs_virtio_net.tx_vr);
+    virtio_pci_set_queue_addr(hw, qnum, &net->rx_vr);
+    virtio_pci_set_queue_addr(hw, qnum + 1, &net->tx_vr);
     // queue is ready.
-    virtio_pci_set_queue_enable(&gs_virtio_net_hw, qnum);
-    virtio_pci_set_queue_enable(&gs_virtio_net_hw, qnum + 1);
+    virtio_pci_set_queue_enable(hw, qnum);
+    virtio_pci_set_queue_enable(hw, qnum + 1);
 
     // tell device we're completely ready.
     status |= VIRTIO_STAT_DRIVER_OK;
-    virtio_pci_set_status(&gs_virtio_net_hw, status);
+    virtio_pci_set_status(hw, status);
 
     // notify only after DRIVER_OK
-    virtio_pci_set_queue_notify(&gs_virtio_net_hw, qnum); // rx queue
+    virtio_pci_set_queue_notify(hw, qnum); // rx queue
 
     virtio_pci_net_cfg();
     return 0;
+}
+
+int virtio_pci_net_init(void)
+{
+    int rc = virtio_pci_net_probe();
+    if (rc) {
+        return rc;
+    }
+    return virtio_pci_net_setup();
 }
 
 void virtio_pci_net_cfg(void)
@@ -195,7 +223,11 @@ int virtio_pci_net_tx(u8 *buf, int buf_len)
     u32 start = rdtime();
     while (*pt_used_idx == *pt_idx) {
         if (rdtime() - start > VIRTIO_TIMEOUT_TICKS) {
-            printf("virtio_pci_net_tx: timeout\n");
+            // The device may still own the descriptor (and buf). Reset it
+            // and rebuild both queues; otherwise tx_used_idx and the used
+            // ring fall out of step and the next call reads a stale entry.
+            printf("virtio_pci_net_tx: timeout, resetting device\n");
+            virtio_pci_net_setup();
             return -1;
         }
     }
@@ -211,14 +243,6 @@ int virtio_pci_net_rx(u8 *buf)
     int qnum = 0;
     struct virtio_net *net = &gs_virtio_net;
 
-    //volatile u16 *pt_used_idx = &net->rx_used_idx;
-    //volatile u16 *pt_idx = &net->rx_vr.used->idx;
-    //printf("rx_used_idx: %d\n", net->rx_used_idx);
-    //printf("rx_vr.used->idx: %d\n", net->rx_vr.used->idx);
-    // wait cmd done
-    //while (*pt_used_idx == *pt_idx)
-    //    ;
-
     //printf("plic pending: 0x%016llx\n", plic_get_pending());
     if (net->rx_used_idx == net->rx_vr.used->idx) { // not rx pkt
         return 0;
@@ -230,6 +254,10 @@ int virtio_pci_net_rx(u8 *buf)
     printf("rx idx: %d\n", nn);
 
     int idx = net->rx_vr.used->ring[nn].id;
+    if (idx < 0 || idx >= (int)net->rx_vr.size) {
+        printf("virtio_pci_net_rx: bad id %d\n", idx);
+        return 0;
+    }
     int rlen = (int)net->rx_vr.used->ring[nn].len - (int)sizeof(struct virtio_net_txhdr);
     if (rlen < 0) {
         rlen = 0;

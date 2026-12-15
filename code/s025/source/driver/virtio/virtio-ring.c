@@ -38,6 +38,15 @@ int virtio_vring_init(struct vring *vr, u8 *buf, u32 buf_len, u32 qsize, int qid
 	vr->used = (struct vring_used *)VQ_ALIGN(&vr->avail->ring[qsize]);
 	printf("vr->used: %p\n", vr->used);
 
+	// start from an empty ring: a previous use of this buffer (e.g. after a
+	// device reset + re-init following a timeout) may have left stale
+	// indices behind, which would make the first completion get lost.
+	vr->avail->flags = 0;
+	vr->avail->idx = 0;
+	vr->used->flags = 0;
+	vr->used->idx = 0;
+	dsb();
+
     u8 *pt = (u8 *)(&vr->used->ring[qsize].len) + 4;
     if (pt > (buf + buf_len)) { // buf overflow
         return -2;

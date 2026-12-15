@@ -66,7 +66,14 @@
 #define restore_irq(x)  write_csr(mstatus, x)
 
 #define cpuid()         read_csr(mhartid)
-#define dsb()           __asm volatile( "fence" )
+
+/*
+ * Full I/O ordering barrier for DMA / MMIO. The "memory" clobber is what
+ * stops the compiler from moving loads and stores across this point; a bare
+ * "fence" would still allow e.g. descriptor writes to be sunk past the
+ * avail-ring update or the notify.
+ */
+#define dsb()           __asm volatile( "fence iorw, iorw" ::: "memory" )
 
 
 #endif //RISCV_H_

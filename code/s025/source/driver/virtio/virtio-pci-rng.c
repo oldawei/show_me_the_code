@@ -16,36 +16,56 @@ static trap_handler_fn gs_rng_msix_handler[] = {
     virtio_pci_rng_cfg_isr,
     virtio_pci_rng_intr };
 
-int virtio_pci_rng_init(void)
+/*
+ * Locate the PCI function and map its capability BARs. Runs once: doing this
+ * again for recovery would re-program the BARs and allocate a new MSI-X
+ * interrupt range every time.
+ */
+static int virtio_pci_rng_probe(void)
 {
     u32 pci_base = pci_device_probe(0x1af4, 0x1005);
-	if (pci_base) {
-		int rc = virtio_pci_read_caps(&gs_virtio_rng_hw, pci_base, gs_rng_msix_handler,
-                sizeof(gs_rng_msix_handler) / sizeof(gs_rng_msix_handler[0]));
-		if (rc) {
-			printf("virtio-rng-pci: read caps failed: %d\n", rc);
-			return rc;
-		}
-		virtio_pci_print_common_cfg(&gs_virtio_rng_hw);
-	} else {
+    if (!pci_base) {
         printf("virtion-rng-pci device not found!\n");
         return -1;
     }
 
+    int rc = virtio_pci_read_caps(&gs_virtio_rng_hw, pci_base, gs_rng_msix_handler,
+            sizeof(gs_rng_msix_handler) / sizeof(gs_rng_msix_handler[0]));
+    if (rc) {
+        printf("virtio-rng-pci: read caps failed: %d\n", rc);
+        return rc;
+    }
+    virtio_pci_print_common_cfg(&gs_virtio_rng_hw);
+    return 0;
+}
+
+/*
+ * Bring the device, feature negotiation and queue 0 back to a working state.
+ * Also used by virtio_pci_rng_read() to recover from a timed-out request.
+ */
+static int virtio_pci_rng_setup(void)
+{
+    virtio_pci_hw_t *hw = &gs_virtio_rng_hw;
+    struct virtio_rng *rng = &gs_virtio_rng;
+
+    // drop any bookkeeping left over from a previous (possibly wedged) run
+    rng->used_idx = 0;
+    rng->avail_idx = 0;
+
     // reset device
-    virtio_pci_set_status(&gs_virtio_rng_hw, 0);
+    virtio_pci_set_status(hw, 0);
 
     u32 status = 0;
     // set ACKNOWLEDGE status bit
     status |= VIRTIO_STAT_ACKNOWLEDGE;
-    virtio_pci_set_status(&gs_virtio_rng_hw, status);
+    virtio_pci_set_status(hw, status);
 
     // set DRIVER status bit
     status |= VIRTIO_STAT_DRIVER;
-    virtio_pci_set_status(&gs_virtio_rng_hw, status);
+    virtio_pci_set_status(hw, status);
 
     // negotiate features: only accept what this driver actually implements.
-    u64 device_features = virtio_pci_get_device_features(&gs_virtio_rng_hw);
+    u64 device_features = virtio_pci_get_device_features(hw);
     printf("device features: 0x%016llx\n", device_features);
     u64 features = (1ULL << VIRTIO_F_VERSION_1);
     features &= device_features;
@@ -54,14 +74,14 @@ int virtio_pci_rng_init(void)
         return -6;
     }
     printf("driver features: 0x%016llx\n", features);
-    virtio_pci_set_driver_features(&gs_virtio_rng_hw, features);
+    virtio_pci_set_driver_features(hw, features);
 
     // tell device that feature negotiation is complete.
     status |= VIRTIO_STAT_FEATURES_OK;
-    virtio_pci_set_status(&gs_virtio_rng_hw, status);
+    virtio_pci_set_status(hw, status);
 
     // re-read status to ensure FEATURES_OK is set.
-    status = virtio_pci_get_status(&gs_virtio_rng_hw);
+    status = virtio_pci_get_status(hw);
     if(!(status & VIRTIO_STAT_FEATURES_OK)) {
         printf("virtio rng FEATURES_OK unset");
         return -2;
@@ -71,13 +91,13 @@ int virtio_pci_rng_init(void)
     int qnum = 0;
     int qsize = 8; //RNG_QSIZE;
     // ensure queue 0 is not in use.
-    if (virtio_pci_get_queue_enable(&gs_virtio_rng_hw, qnum)) {
+    if (virtio_pci_get_queue_enable(hw, qnum)) {
         printf("virtio rng should not be ready");
         return -3;
     }
 
     // check maximum queue size.
-    u32 max = virtio_pci_get_queue_size(&gs_virtio_rng_hw, qnum);
+    u32 max = virtio_pci_get_queue_size(hw, qnum);
     printf("queue_0 max size: %d\n", max);
     if(max == 0){
         printf("virtio rng has no queue 0");
@@ -87,31 +107,38 @@ int virtio_pci_rng_init(void)
         printf("virtio rng max queue too short");
         return -5;
     }
-    gs_virtio_rng.qsize = qsize;
+    rng->qsize = qsize;
 
-    int r = virtio_vring_init(&gs_virtio_rng.vr, gs_rng_buf, sizeof(gs_rng_buf), qsize, qnum);
+    int r = virtio_vring_init(&rng->vr, gs_rng_buf, sizeof(gs_rng_buf), qsize, qnum);
     if (r) {
         printf("virtio_vring_init failed1: %d\n", r);
         return r;
     }
 
     // set queue size.
-    virtio_pci_set_queue_size(&gs_virtio_rng_hw, qnum, qsize);
+    virtio_pci_set_queue_size(hw, qnum, qsize);
     // enable msix
-    //virtio_pci_disable_config_msix(&gs_virtio_rng_hw);
-    virtio_pci_set_config_msix(&gs_virtio_rng_hw, 0);
-    //virtio_pci_disable_queue_msix(&gs_virtio_rng_hw, qnum);
-    virtio_pci_set_queue_msix(&gs_virtio_rng_hw, qnum, 1);
+    virtio_pci_set_config_msix(hw, 0);
+    virtio_pci_set_queue_msix(hw, qnum, 1);
     // write physical addresses.
-    virtio_pci_set_queue_addr(&gs_virtio_rng_hw, qnum, &gs_virtio_rng.vr);
+    virtio_pci_set_queue_addr(hw, qnum, &rng->vr);
     // queue is ready.
-    virtio_pci_set_queue_enable(&gs_virtio_rng_hw, qnum);
+    virtio_pci_set_queue_enable(hw, qnum);
 
     // tell device we're completely ready.
     status |= VIRTIO_STAT_DRIVER_OK;
-    virtio_pci_set_status(&gs_virtio_rng_hw, status);
+    virtio_pci_set_status(hw, status);
 
     return 0;
+}
+
+int virtio_pci_rng_init(void)
+{
+    int rc = virtio_pci_rng_probe();
+    if (rc) {
+        return rc;
+    }
+    return virtio_pci_rng_setup();
 }
 
 int virtio_pci_rng_read(u8 *buf, int len)
@@ -136,7 +163,10 @@ int virtio_pci_rng_read(u8 *buf, int len)
     u32 start = rdtime();
     while (*pt_used_idx == *pt_idx) {
         if (rdtime() - start > VIRTIO_TIMEOUT_TICKS) {
-            printf("virtio_pci_rng_read: timeout\n");
+            // The device may still own the descriptor. Reset it and rebuild
+            // the queue so the next call starts from a consistent state.
+            printf("virtio_pci_rng_read: timeout, resetting device\n");
+            virtio_pci_rng_setup();
             return -1;
         }
     }

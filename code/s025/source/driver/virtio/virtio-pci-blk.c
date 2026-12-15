@@ -17,36 +17,59 @@ static trap_handler_fn gs_blk_msix_handler[] = {
     virtio_pci_blk_cfg_isr,
     virtio_pci_blk_intr };
 
-int virtio_pci_blk_init(void)
+/*
+ * Locate the PCI function and map its capability BARs. Runs once: doing this
+ * again for recovery would re-program the BARs and allocate a new MSI-X
+ * interrupt range every time.
+ */
+static int virtio_pci_blk_probe(void)
 {
     u32 pci_base = pci_device_probe(0x1af4, 0x1001);
-	if (pci_base) {
-		int rc = virtio_pci_read_caps(&gs_virtio_blk_hw, pci_base, gs_blk_msix_handler,
-                sizeof(gs_blk_msix_handler) / sizeof(gs_blk_msix_handler[0]));
-		if (rc) {
-			printf("virtio-blk-pci: read caps failed: %d\n", rc);
-			return rc;
-		}
-		virtio_pci_print_common_cfg(&gs_virtio_blk_hw);
-	} else {
+    if (!pci_base) {
         printf("virtion-blk-pci device not found!\n");
         return -1;
     }
 
+    int rc = virtio_pci_read_caps(&gs_virtio_blk_hw, pci_base, gs_blk_msix_handler,
+            sizeof(gs_blk_msix_handler) / sizeof(gs_blk_msix_handler[0]));
+    if (rc) {
+        printf("virtio-blk-pci: read caps failed: %d\n", rc);
+        return rc;
+    }
+    virtio_pci_print_common_cfg(&gs_virtio_blk_hw);
+    return 0;
+}
+
+/*
+ * Bring the device, feature negotiation and queue 0 back to a working state.
+ * Also used by virtio_pci_blk_rw() to recover from a timed-out request.
+ */
+static int virtio_pci_blk_setup(void)
+{
+    virtio_pci_hw_t *hw = &gs_virtio_blk_hw;
+    struct virtio_blk *blk = &gs_virtio_blk;
+
+    // drop any bookkeeping left over from a previous (possibly wedged) run
+    blk->used_idx = 0;
+    blk->avail_idx = 0;
+    for (int i = 0; i < BLK_QSIZE; ++i) {
+        blk->info[i] = NULL;
+    }
+
     // reset device
-    virtio_pci_set_status(&gs_virtio_blk_hw, 0);
+    virtio_pci_set_status(hw, 0);
 
     u32 status = 0;
     // set ACKNOWLEDGE status bit
     status |= VIRTIO_STAT_ACKNOWLEDGE;
-    virtio_pci_set_status(&gs_virtio_blk_hw, status);
+    virtio_pci_set_status(hw, status);
 
     // set DRIVER status bit
     status |= VIRTIO_STAT_DRIVER;
-    virtio_pci_set_status(&gs_virtio_blk_hw, status);
+    virtio_pci_set_status(hw, status);
 
     // negotiate features: only accept what this driver actually implements.
-    u64 device_features = virtio_pci_get_device_features(&gs_virtio_blk_hw);
+    u64 device_features = virtio_pci_get_device_features(hw);
     printf("device features: 0x%016llx\n", device_features);
     u64 features = (1ULL << VIRTIO_F_VERSION_1);
     features &= device_features;
@@ -55,14 +78,14 @@ int virtio_pci_blk_init(void)
         return -6;
     }
     printf("driver features: 0x%016llx\n", features);
-    virtio_pci_set_driver_features(&gs_virtio_blk_hw, features);
+    virtio_pci_set_driver_features(hw, features);
 
     // tell device that feature negotiation is complete.
     status |= VIRTIO_STAT_FEATURES_OK;
-    virtio_pci_set_status(&gs_virtio_blk_hw, status);
+    virtio_pci_set_status(hw, status);
 
     // re-read status to ensure FEATURES_OK is set.
-    status = virtio_pci_get_status(&gs_virtio_blk_hw);
+    status = virtio_pci_get_status(hw);
     if(!(status & VIRTIO_STAT_FEATURES_OK)) {
         printf("virtio disk FEATURES_OK unset");
         return -2;
@@ -72,13 +95,13 @@ int virtio_pci_blk_init(void)
     int qnum = 0;
     int qsize = BLK_QSIZE;
     // ensure queue 0 is not in use.
-    if (virtio_pci_get_queue_enable(&gs_virtio_blk_hw, qnum)) {
+    if (virtio_pci_get_queue_enable(hw, qnum)) {
         printf("virtio disk should not be ready");
         return -3;
     }
 
     // check maximum queue size.
-    u32 max = virtio_pci_get_queue_size(&gs_virtio_blk_hw, qnum);
+    u32 max = virtio_pci_get_queue_size(hw, qnum);
     printf("queue_0 max size: %d\n", max);
     if(max == 0){
         printf("virtio disk has no queue 0");
@@ -88,32 +111,39 @@ int virtio_pci_blk_init(void)
         printf("virtio disk max queue too short");
         return -5;
     }
-    gs_virtio_blk.qsize = qsize;
+    blk->qsize = qsize;
 
-    int r = virtio_vring_init(&gs_virtio_blk.vr, gs_blk_buf, sizeof(gs_blk_buf), qsize, qnum);
+    int r = virtio_vring_init(&blk->vr, gs_blk_buf, sizeof(gs_blk_buf), qsize, qnum);
     if (r) {
         printf("virtio_vring_init failed: %d\n", r);
         return r;
     }
 
     // set queue size.
-    virtio_pci_set_queue_size(&gs_virtio_blk_hw, qnum, qsize);
+    virtio_pci_set_queue_size(hw, qnum, qsize);
     // enable msix
-    virtio_pci_set_config_msix(&gs_virtio_blk_hw, 0);
-    virtio_pci_set_queue_msix(&gs_virtio_blk_hw, qnum, 1);
-    //virtio_pci_disable_config_msix(&gs_virtio_blk_hw);
-    //virtio_pci_disable_queue_msix(&gs_virtio_blk_hw, qnum);
+    virtio_pci_set_config_msix(hw, 0);
+    virtio_pci_set_queue_msix(hw, qnum, 1);
     // write physical addresses.
-    virtio_pci_set_queue_addr(&gs_virtio_blk_hw, qnum, &gs_virtio_blk.vr);
+    virtio_pci_set_queue_addr(hw, qnum, &blk->vr);
     // queue is ready.
-    virtio_pci_set_queue_enable(&gs_virtio_blk_hw, qnum);
+    virtio_pci_set_queue_enable(hw, qnum);
 
     // tell device we're completely ready.
     status |= VIRTIO_STAT_DRIVER_OK;
-    virtio_pci_set_status(&gs_virtio_blk_hw, status);
+    virtio_pci_set_status(hw, status);
 
     virtio_pci_blk_cfg();
     return 0;
+}
+
+int virtio_pci_blk_init(void)
+{
+    int rc = virtio_pci_blk_probe();
+    if (rc) {
+        return rc;
+    }
+    return virtio_pci_blk_setup();
 }
 
 void virtio_pci_blk_cfg(void)
@@ -182,8 +212,13 @@ void virtio_pci_blk_rw(struct blk_buf *b)
     u32 start = rdtime();
     while (*pflag == 1) {
         if (rdtime() - start > VIRTIO_TIMEOUT_TICKS) {
-            printf("virtio_pci_blk_rw: timeout\n");
-            break;
+            // The descriptor is still owned by the device. Reset it and
+            // rebuild the queue so a late completion can never touch this
+            // (about to die) call frame through blk->info[].
+            printf("virtio_pci_blk_rw: timeout, resetting device\n");
+            b->flag = 0;
+            virtio_pci_blk_setup();
+            return;
         }
     }
     blk->info[idx[0]] = NULL;
@@ -204,15 +239,24 @@ int virtio_pci_blk_intr(int irq)
     dsb();
     while (blk->used_idx != blk->vr.used->idx) {
         int id = blk->vr.used->ring[blk->used_idx % blk->vr.size].id;
+        blk->used_idx += 1;
+        if (id < 0 || id >= (int)blk->vr.size) {
+            printf("virtio_pci_blk_intr: bad id %d\n", id);
+            continue;
+        }
         //printf("virtio_blk_intr id: %d, status: 0x%02x\n", id, blk->status[id]);
         if (blk->status[id] != 0) {
             printf("virtio_pci_blk_intr status: %d\n", blk->status[id]);
         }
 
         struct blk_buf *b = blk->info[id];
+        blk->info[id] = NULL;
         //printf("virtio_blk_intr b: %p\n", b);
-        b->flag = 0;   // blk is done
-        blk->used_idx += 1;
+        // a timed-out request is detached by the reset path, so b may be
+        // NULL here; never dereference it unconditionally.
+        if (b) {
+            b->flag = 0;   // blk is done
+        }
         dsb();
         //printf("virtio_blk_intr b->flag: %d\n", b->flag);
     }
