@@ -25,15 +25,15 @@ int virtio_vring_init(struct vring *vr, u8 *buf, u32 buf_len, u32 qsize, int qid
 {
     // the ring indexing and the used-ring layout assume a power-of-two size
     if (!vr || !buf) {
-        return -1;
+        return VIRTIO_E_ERROR;
     }
     if (qsize == 0 || (qsize & (qsize - 1)) != 0) {
-        return -1;
+        return VIRTIO_E_ERROR;
     }
 
     u32 vr_size = virtio_vring_size(qsize);
     if (vr_size > buf_len) { // buf is small
-        return -1;
+        return VIRTIO_E_ERROR;
     }
 
 	VLOG("buf: %p, len: %d, qsize: %d\n", buf, buf_len, qsize);
@@ -58,7 +58,7 @@ int virtio_vring_init(struct vring *vr, u8 *buf, u32 buf_len, u32 qsize, int qid
 
     u8 *pt = (u8 *)(&vr->used->ring[qsize].len) + 4;
     if (pt > (buf + buf_len)) { // buf overflow
-        return -2;
+        return VIRTIO_E_ERROR;
     }
 
     return 0;

@@ -45,7 +45,7 @@ static int virtio_rng_setup(void)
     features &= device_features;
     if (!(features & (1ULL << VIRTIO_F_VERSION_1))) {
         printf("virtio rng: VIRTIO_F_VERSION_1 not supported\n");
-        return -6;
+        return VIRTIO_E_NO_VERSION_1;
     }
     printf("driver features: 0x%016llx\n", features);
     virtio_mmio_set_guest_features(base, features);
@@ -58,7 +58,7 @@ static int virtio_rng_setup(void)
     status = virtio_mmio_get_status(base);
     if(!(status & VIRTIO_STAT_FEATURES_OK)) {
         printf("virtio entropy FEATURES_OK unset");
-        return -2;
+        return VIRTIO_E_FEATURES;
     }
 
     // initialize queue 0.
@@ -67,18 +67,18 @@ static int virtio_rng_setup(void)
     // ensure queue 0 is not in use.
     if (virtio_mmio_get_queue_ready(base, qnum)) {
         printf("virtio entropy should not be ready");
-        return -3;
+        return VIRTIO_E_QUEUE_BUSY;
     }
 
     // check maximum queue size.
     u32 max = virtio_mmio_get_queue_size(base, qnum);
     if(max == 0){
         printf("virtio entropy has no queue 0");
-        return -4;
+        return VIRTIO_E_NO_QUEUE;
     }
     if(max < qsize){
         printf("virtio entropy max queue too short");
-        return -5;
+        return VIRTIO_E_QUEUE_SHORT;
     }
     printf("queue_0 max size: %d\n", max);
     rng->qsize = qsize;
@@ -135,7 +135,7 @@ int virtio_rng_init(u32 base)
         virtio_mmio_read_reg(base, VIRTIO_MMIO_DEVICE_ID) != 4 ||
         virtio_mmio_read_reg(base, VIRTIO_MMIO_VENDOR_ID) != 0x554d4551) {
         printf("could not find virtio entropy\n");
-        return -1;
+        return VIRTIO_E_NO_DEVICE;
     }
 
     gs_virtio_rng.base = base;
@@ -156,7 +156,7 @@ static int virtio_rng_submit(u8 *buf, int len, int suppress_irq, int *idx0)
     struct virtio_rng *rng = &gs_virtio_rng;
 
     if (!buf || len <= 0 || rng->qsize == 0) {
-        return -1;
+        return VIRTIO_E_ERROR;
     }
 
     // polling reaps the used entry itself, so tell the device to stay quiet
@@ -186,7 +186,7 @@ int virtio_rng_read(u8 *buf, int len)
 
     rng->done = 0;
     if (virtio_rng_submit(buf, len, 0, &idx0)) {
-        return -1;
+        return VIRTIO_E_ERROR;
     }
 
     // wait cmd done, with timeout to avoid hanging forever
@@ -199,7 +199,7 @@ int virtio_rng_read(u8 *buf, int len)
             if (virtio_rng_setup()) {
                 virtio_rng_abort();
             }
-            return -1;
+            return VIRTIO_E_ERROR;
         }
     }
 
@@ -219,7 +219,7 @@ int virtio_rng_read_poll(u8 *buf, int len)
     int idx0;
 
     if (virtio_rng_submit(buf, len, 1, &idx0)) {
-        return -1;
+        return VIRTIO_E_ERROR;
     }
 
     // the device writes used->idx behind our back: force a re-read
@@ -232,7 +232,7 @@ int virtio_rng_read_poll(u8 *buf, int len)
             if (virtio_rng_setup()) {
                 virtio_rng_abort();
             }
-            return -1;
+            return VIRTIO_E_ERROR;
         }
     }
 

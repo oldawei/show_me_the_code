@@ -31,7 +31,7 @@ static int virtio_pci_rng_probe(void)
     u32 pci_base = pci_device_probe(0x1af4, 0x1005);
     if (!pci_base) {
         printf("virtion-rng-pci device not found!\n");
-        return -1;
+        return VIRTIO_E_NO_DEVICE;
     }
 
     int rc = virtio_pci_read_caps(&gs_virtio_rng_hw, pci_base, gs_rng_msix_handler,
@@ -81,7 +81,7 @@ static int virtio_pci_rng_setup(void)
     features &= device_features;
     if (!(features & (1ULL << VIRTIO_F_VERSION_1))) {
         printf("virtio rng: VIRTIO_F_VERSION_1 not supported\n");
-        return -6;
+        return VIRTIO_E_NO_VERSION_1;
     }
     printf("driver features: 0x%016llx\n", features);
     virtio_pci_set_driver_features(hw, features);
@@ -94,7 +94,7 @@ static int virtio_pci_rng_setup(void)
     status = virtio_pci_get_status(hw);
     if(!(status & VIRTIO_STAT_FEATURES_OK)) {
         printf("virtio rng FEATURES_OK unset");
-        return -2;
+        return VIRTIO_E_FEATURES;
     }
 
     // initialize queue 0.
@@ -103,7 +103,7 @@ static int virtio_pci_rng_setup(void)
     // ensure queue 0 is not in use.
     if (virtio_pci_get_queue_enable(hw, qnum)) {
         printf("virtio rng should not be ready");
-        return -3;
+        return VIRTIO_E_QUEUE_BUSY;
     }
 
     // check maximum queue size.
@@ -111,11 +111,11 @@ static int virtio_pci_rng_setup(void)
     printf("queue_0 max size: %d\n", max);
     if(max == 0){
         printf("virtio rng has no queue 0");
-        return -4;
+        return VIRTIO_E_NO_QUEUE;
     }
     if(max < qsize){
         printf("virtio rng max queue too short");
-        return -5;
+        return VIRTIO_E_QUEUE_SHORT;
     }
     rng->qsize = qsize;
 
@@ -184,7 +184,7 @@ static int virtio_pci_rng_submit(u8 *buf, int len, int suppress_irq, int *idx0)
     struct virtio_rng *rng = &gs_virtio_rng;
 
     if (!buf || len <= 0 || rng->qsize == 0) {
-        return -1;
+        return VIRTIO_E_ERROR;
     }
 
     // polling reaps the used entry itself, so tell the device to stay quiet
@@ -210,7 +210,7 @@ int virtio_pci_rng_read(u8 *buf, int len)
 
     rng->done = 0;
     if (virtio_pci_rng_submit(buf, len, 0, &idx0)) {
-        return -1;
+        return VIRTIO_E_ERROR;
     }
 
     // wait cmd done, with timeout to avoid hanging forever
@@ -223,7 +223,7 @@ int virtio_pci_rng_read(u8 *buf, int len)
             if (virtio_pci_rng_setup()) {
                 virtio_pci_rng_abort();
             }
-            return -1;
+            return VIRTIO_E_ERROR;
         }
     }
 
@@ -240,7 +240,7 @@ int virtio_pci_rng_read_poll(u8 *buf, int len)
     int idx0;
 
     if (virtio_pci_rng_submit(buf, len, 1, &idx0)) {
-        return -1;
+        return VIRTIO_E_ERROR;
     }
 
     // the device writes used->idx behind our back: force a re-read
@@ -253,7 +253,7 @@ int virtio_pci_rng_read_poll(u8 *buf, int len)
             if (virtio_pci_rng_setup()) {
                 virtio_pci_rng_abort();
             }
-            return -1;
+            return VIRTIO_E_ERROR;
         }
     }
 

@@ -35,7 +35,7 @@ static int virtio_pci_net_probe(void)
     u32 pci_base = pci_device_probe(0x1af4, 0x1000);
     if (!pci_base) {
         printf("virtion-net-pci device not found!\n");
-        return -1;
+        return VIRTIO_E_NO_DEVICE;
     }
 
     int rc = virtio_pci_read_caps(&gs_virtio_net_hw, pci_base, gs_net_msix_handler,
@@ -92,7 +92,7 @@ static int virtio_pci_net_setup(void)
     features &= device_features;
     if (!(features & (1ULL << VIRTIO_F_VERSION_1))) {
         printf("virtio net: VIRTIO_F_VERSION_1 not supported\n");
-        return -6;
+        return VIRTIO_E_NO_VERSION_1;
     }
     printf("driver features: 0x%016llx\n", features);
     virtio_pci_set_driver_features(hw, features);
@@ -106,7 +106,7 @@ static int virtio_pci_net_setup(void)
     status = virtio_pci_get_status(hw);
     if(!(status & VIRTIO_STAT_FEATURES_OK)) {
         printf("virtio net FEATURES_OK unset");
-        return -2;
+        return VIRTIO_E_FEATURES;
     }
 
     // initialize queue 0.
@@ -115,18 +115,18 @@ static int virtio_pci_net_setup(void)
     // ensure queue 0 is not in use.
     if (virtio_pci_get_queue_enable(hw, qnum)) {
         printf("virtio net should not be ready");
-        return -3;
+        return VIRTIO_E_QUEUE_BUSY;
     }
 
     // check maximum queue size.
     u32 max = virtio_pci_get_queue_size(hw, qnum);
     if(max == 0){
         printf("virtio net has no queue 0");
-        return -4;
+        return VIRTIO_E_NO_QUEUE;
     }
     if(max < qsize){
         printf("virtio net max queue too short");
-        return -5;
+        return VIRTIO_E_QUEUE_SHORT;
     }
     printf("queue_0 max size: %d\n", max);
     net->qsize = qsize;
@@ -255,7 +255,7 @@ static int virtio_pci_net_tx_submit(u8 *buf, int buf_len, int suppress_irq, int 
 
     if (!buf || buf_len <= 0 || buf_len > VIRTIO_NET_PKT_LEN || net->qsize == 0) {
         printf("virtio_pci_net_tx: invalid buffer or device not ready!\n");
-        return -1;
+        return VIRTIO_E_ERROR;
     }
 
     // polling reaps the used entry itself, so tell the device to stay quiet
@@ -289,7 +289,7 @@ int virtio_pci_net_tx(u8 *buf, int buf_len)
 
     net->tx_done = 0;
     if (virtio_pci_net_tx_submit(buf, buf_len, 0, &idx0)) {
-        return -1;
+        return VIRTIO_E_ERROR;
     }
 
     // wait cmd done, with timeout to avoid hanging forever
@@ -303,7 +303,7 @@ int virtio_pci_net_tx(u8 *buf, int buf_len)
             if (virtio_pci_net_setup()) {
                 virtio_pci_net_abort();
             }
-            return -1;
+            return VIRTIO_E_ERROR;
         }
     }
 
@@ -320,7 +320,7 @@ int virtio_pci_net_tx_poll(u8 *buf, int buf_len)
     int idx0;
 
     if (virtio_pci_net_tx_submit(buf, buf_len, 1, &idx0)) {
-        return -1;
+        return VIRTIO_E_ERROR;
     }
 
     // the device writes used->idx behind our back: force a re-read
@@ -333,7 +333,7 @@ int virtio_pci_net_tx_poll(u8 *buf, int buf_len)
             if (virtio_pci_net_setup()) {
                 virtio_pci_net_abort();
             }
-            return -1;
+            return VIRTIO_E_ERROR;
         }
     }
 
@@ -362,8 +362,8 @@ int virtio_pci_net_rx(u8 *buf)
         printf("virtio_pci_net_rx: bad id %d\n", idx);
         return 0;
     }
-    // VIRTIO_NET_F_MRG_RXBUF is not negotiated: the rx header is 10 bytes
-    // and each used entry holds exactly one packet
+    // VIRTIO 1.0 header is 12 bytes (MRG_RXBUF is not negotiated, so each
+    // used entry holds exactly one packet and num_buffers is always 0)
     int rlen = (int)net->rx_vr.used->ring[nn].len - (int)sizeof(struct virtio_net_txhdr);
     if (rlen < 0) {
         rlen = 0;

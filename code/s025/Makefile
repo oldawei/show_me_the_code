@@ -26,10 +26,10 @@ BIN_NAME	= $(BUILD_DIR)/demo
 
 all: DIR $(BIN_NAME).elf
 
-# make DEBUG=1 adds the driver's verbose per-request logging.
-# Note: object files are not rebuilt when DEBUG changes, run "make clean"
-# before toggling it.
+# make DEBUG=1 adds the driver's verbose per-request logging. A stamp file
+# records the value so toggling it rebuilds every object automatically.
 DEBUG ?= 0
+DEBUG_STAMP = $(BUILD_DIR)/.debug-$(DEBUG)
 
 CFLAGS = ${ABI} -Wall -O2
 CFLAGS += -Werror -Wfatal-errors
@@ -156,12 +156,17 @@ ${BIN_NAME}.elf: $(OBJS) qemu.lds Makefile
 	@echo 'File Headers:'
 	$(FE) -l $@
 
-$(BUILD_DIR)/%.o: %.c Makefile
+$(DEBUG_STAMP):
+	@mkdir -p $(BUILD_DIR)
+	@rm -f $(BUILD_DIR)/.debug-*
+	@touch $@
+
+$(BUILD_DIR)/%.o: %.c Makefile $(DEBUG_STAMP)
 	@mkdir -p $(@D)
 	@echo building $<
 	@$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
-$(BUILD_DIR)/%.o: %.S Makefile
+$(BUILD_DIR)/%.o: %.S Makefile $(DEBUG_STAMP)
 	@mkdir -p $(@D)
 	@echo building $<
 	@$(CC) $(CFLAGS) -MMD -MP -c $< -o $@

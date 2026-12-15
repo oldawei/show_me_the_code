@@ -33,7 +33,7 @@ static void *get_cfg_addr(u32 pci_base, struct virtio_pci_cap *cap)
 int virtio_pci_msix_rearm(virtio_pci_hw_t *hw, u32 pci_base, trap_handler_fn *msix_isr, int isr_cnt)
 {
     if (hw->msix.cap_pos == 0) {
-        return -1;
+        return VIRTIO_E_NO_MSIX;
     }
 
     // reuses the irq numbers cached in hw->msix, so this is idempotent
@@ -132,14 +132,14 @@ next:
     if (hw->common_cfg == NULL || hw->notify_cfg == NULL ||
 	    hw->isr_cfg == NULL) {
 		printf("no modern virtio pci device found.\n");
-		return -1;
+		return VIRTIO_E_NO_DEVICE;
 	}
 
     // this driver only delivers interrupts through MSI-X (APLIC/IMSIC);
     // silently falling back to legacy INTx would never receive anything
     if (hw->use_msix != VIRTIO_MSIX_ENABLED) {
         printf("virtio-pci: msi-x is not available\n");
-        return -2;
+        return VIRTIO_E_NO_MSIX;
     }
 
     VLOG("found modern virtio pci device.\n");

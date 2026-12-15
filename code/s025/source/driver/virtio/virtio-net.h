@@ -53,6 +53,11 @@ struct virtio_net_config {
 	u32 supported_hash_types;
 } __attribute__((packed));
 
+/*
+ * VirtIO 1.0 network header: 12 bytes. num_buffers is part of the common
+ * header and only meaningful on receive when VIRTIO_NET_F_MRG_RXBUF is
+ * negotiated (it is not negotiated here, so the field is always 0).
+ */
 struct virtio_net_rxpkt {
 #define VIRTIO_NET_HDR_F_NEEDS_CSUM 1
 #define VIRTIO_NET_HDR_F_DATA_VALID 2
@@ -69,7 +74,7 @@ struct virtio_net_rxpkt {
 	u16 gso_size;
 	u16 csum_start;
 	u16 csum_offset;
-	//u16 num_buffers; (Only if VIRTIO_NET_F_MRG_RXBUFT negotiated)
+	u16 num_buffers;	// VERSION_1 header is 12 bytes
 	//u32 hash_value; (Only if VIRTIO_NET_F_HASH_REPORT negotiated)
 	//u16 hash_report; (Only if VIRTIO_NET_F_HASH_REPORT negotiated)
 	//u16 padding_reserved; (Only if VIRTIO_NET_F_HASH_REPORT negotiated)
@@ -84,7 +89,7 @@ struct virtio_net_txhdr {
 	u16 gso_size;
 	u16 csum_start;
 	u16 csum_offset;
-	//u16 num_buffers; (Only if VIRTIO_NET_F_MRG_RXBUFT negotiated)
+	u16 num_buffers;	// VERSION_1 header is 12 bytes; unused on tx
 	//u32 hash_value; (Only if VIRTIO_NET_F_HASH_REPORT negotiated)
 	//u16 hash_report; (Only if VIRTIO_NET_F_HASH_REPORT negotiated)
 	//u16 padding_reserved; (Only if VIRTIO_NET_F_HASH_REPORT negotiated)

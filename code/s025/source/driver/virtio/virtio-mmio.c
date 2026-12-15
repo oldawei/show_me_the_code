@@ -67,11 +67,13 @@ void virtio_mmio_set_guest_features(u32 base, u64 features)
     u32 f0 = features & 0xFFFFFFFF;
     u32 f1 = (features >> 32) & 0xFFFFFFFF;
 
-    VTMO_REG(base, VIRTIO_MMIO_HOST_FEATURES_SEL) = 0;
+    // DriverFeatures* not DeviceFeatures*: writing the device selector here
+    // makes both words land in the low 32 bits, silently losing VERSION_1
+    VTMO_REG(base, VIRTIO_MMIO_GUEST_FEATURES_SEL) = 0;
 	dsb();
     VTMO_REG(base, VIRTIO_MMIO_GUEST_FEATURES) = f0;
 
-    VTMO_REG(base, VIRTIO_MMIO_HOST_FEATURES_SEL) = 1;
+    VTMO_REG(base, VIRTIO_MMIO_GUEST_FEATURES_SEL) = 1;
 	dsb();
     VTMO_REG(base, VIRTIO_MMIO_GUEST_FEATURES) = f1;
 }

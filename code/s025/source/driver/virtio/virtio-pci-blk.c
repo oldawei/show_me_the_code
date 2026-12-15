@@ -33,7 +33,7 @@ static int virtio_pci_blk_probe(void)
     u32 pci_base = pci_device_probe(0x1af4, 0x1001);
     if (!pci_base) {
         printf("virtion-blk-pci device not found!\n");
-        return -1;
+        return VIRTIO_E_NO_DEVICE;
     }
 
     int rc = virtio_pci_read_caps(&gs_virtio_blk_hw, pci_base, gs_blk_msix_handler,
@@ -85,7 +85,7 @@ static int virtio_pci_blk_setup(void)
     features &= device_features;
     if (!(features & (1ULL << VIRTIO_F_VERSION_1))) {
         printf("virtio blk: VIRTIO_F_VERSION_1 not supported\n");
-        return -6;
+        return VIRTIO_E_NO_VERSION_1;
     }
     printf("driver features: 0x%016llx\n", features);
     virtio_pci_set_driver_features(hw, features);
@@ -99,7 +99,7 @@ static int virtio_pci_blk_setup(void)
     status = virtio_pci_get_status(hw);
     if(!(status & VIRTIO_STAT_FEATURES_OK)) {
         printf("virtio disk FEATURES_OK unset");
-        return -2;
+        return VIRTIO_E_FEATURES;
     }
 
     // initialize queue 0.
@@ -108,7 +108,7 @@ static int virtio_pci_blk_setup(void)
     // ensure queue 0 is not in use.
     if (virtio_pci_get_queue_enable(hw, qnum)) {
         printf("virtio disk should not be ready");
-        return -3;
+        return VIRTIO_E_QUEUE_BUSY;
     }
 
     // check maximum queue size.
@@ -116,11 +116,11 @@ static int virtio_pci_blk_setup(void)
     printf("queue_0 max size: %d\n", max);
     if(max == 0){
         printf("virtio disk has no queue 0");
-        return -4;
+        return VIRTIO_E_NO_QUEUE;
     }
     if(max < qsize){
         printf("virtio disk max queue too short");
-        return -5;
+        return VIRTIO_E_QUEUE_SHORT;
     }
     blk->qsize = qsize;
 
@@ -229,7 +229,7 @@ static int virtio_pci_blk_submit(struct blk_buf *b, int suppress_irq, int *idx0)
 
     if (!b || !b->data || blk->qsize == 0) {
         printf("virtio_pci_blk_rw: null request or device not ready!\n");
-        return -1;
+        return VIRTIO_E_ERROR;
     }
 
     u64 sector = (u64)b->addr / SECTOR_SIZE;
@@ -239,7 +239,7 @@ static int virtio_pci_blk_submit(struct blk_buf *b, int suppress_irq, int *idx0)
     if ((b->addr % SECTOR_SIZE) || (b->data_len == 0) ||
         (b->data_len % SECTOR_SIZE) || (sector_end > blk->capacity)) {
         printf("virtio_blk_rw: invalid addr/len!\n");
-        return -1;
+        return VIRTIO_E_ERROR;
     }
 
     // polling reaps the used entry itself, so tell the device to stay quiet
@@ -280,7 +280,7 @@ static int virtio_pci_blk_complete(int idx0)
 
     dsb();
     if (blk->used_idx == blk->vr.used->idx) {
-        return -1;  // spurious wake-up
+        return VIRTIO_E_ERROR;  // spurious wake-up
     }
 
     int id = blk->vr.used->ring[blk->used_idx % blk->vr.size].id;
@@ -289,11 +289,11 @@ static int virtio_pci_blk_complete(int idx0)
 
     if (id != idx0) {
         printf("virtio_pci_blk: unexpected id %d (want %d)\n", id, idx0);
-        return -1;
+        return VIRTIO_E_ERROR;
     }
     if (blk->status[idx0] != 0) {
         printf("virtio_pci_blk: status %d\n", blk->status[idx0]);
-        return -1;
+        return VIRTIO_E_ERROR;
     }
     return 0;
 }
@@ -306,7 +306,7 @@ int virtio_pci_blk_rw(struct blk_buf *b)
 
     blk->done = 0;
     if (virtio_pci_blk_submit(b, 0, &idx0)) {
-        return -1;
+        return VIRTIO_E_ERROR;
     }
 
     // wait cmd done, with timeout to avoid hanging forever
@@ -320,7 +320,7 @@ int virtio_pci_blk_rw(struct blk_buf *b)
             if (virtio_pci_blk_setup()) {
                 virtio_pci_blk_abort();
             }
-            return -1;
+            return VIRTIO_E_ERROR;
         }
     }
     return virtio_pci_blk_complete(idx0);
@@ -333,7 +333,7 @@ int virtio_pci_blk_rw_poll(struct blk_buf *b)
     int idx0;
 
     if (virtio_pci_blk_submit(b, 1, &idx0)) {
-        return -1;
+        return VIRTIO_E_ERROR;
     }
 
     // the device writes used->idx behind our back: force a re-read
@@ -346,7 +346,7 @@ int virtio_pci_blk_rw_poll(struct blk_buf *b)
             if (virtio_pci_blk_setup()) {
                 virtio_pci_blk_abort();
             }
-            return -1;
+            return VIRTIO_E_ERROR;
         }
     }
     return virtio_pci_blk_complete(idx0);
@@ -363,7 +363,7 @@ static int virtio_pci_blk_flush_submit(int poll, int *idx0)
     int idx[2];
 
     if (blk->qsize == 0) {
-        return -1;
+        return VIRTIO_E_ERROR;
     }
     if (!(blk->features & (1ULL << VIRTIO_BLK_F_FLUSH))) {
         return 0;
@@ -404,7 +404,7 @@ static int virtio_pci_blk_flush_common(int poll)
         return 0;   // platform does not offer FLUSH, nothing to do
     }
     if (rc < 0) {
-        return -1;
+        return VIRTIO_E_ERROR;
     }
 
     if (poll) {
@@ -416,7 +416,7 @@ static int virtio_pci_blk_flush_common(int poll)
                 if (virtio_pci_blk_setup()) {
                     virtio_pci_blk_abort();
                 }
-                return -1;
+                return VIRTIO_E_ERROR;
             }
         }
     } else {
@@ -427,7 +427,7 @@ static int virtio_pci_blk_flush_common(int poll)
                 if (virtio_pci_blk_setup()) {
                     virtio_pci_blk_abort();
                 }
-                return -1;
+                return VIRTIO_E_ERROR;
             }
         }
     }
