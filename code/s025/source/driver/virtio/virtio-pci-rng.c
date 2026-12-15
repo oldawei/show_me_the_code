@@ -132,19 +132,42 @@ static int virtio_pci_rng_setup(void)
     return 0;
 }
 
+static void virtio_pci_rng_abort(void)
+{
+    struct virtio_rng *rng = &gs_virtio_rng;
+
+    // stop msi-x delivery and leave the device cleanly reset
+    pci_msix_close(&gs_virtio_rng_hw.msix);
+    virtio_pci_set_status(&gs_virtio_rng_hw, VIRTIO_STAT_FAILED);
+    virtio_pci_set_status(&gs_virtio_rng_hw, 0);
+
+    rng->used_idx = 0;
+    rng->avail_idx = 0;
+}
+
 int virtio_pci_rng_init(void)
 {
     int rc = virtio_pci_rng_probe();
     if (rc) {
         return rc;
     }
-    return virtio_pci_rng_setup();
+
+    rc = virtio_pci_rng_setup();
+    if (rc) {
+        virtio_pci_rng_abort();
+    }
+    return rc;
 }
 
 int virtio_pci_rng_read(u8 *buf, int len)
 {
     int qnum = 0;
     struct virtio_rng *rng = &gs_virtio_rng;
+
+    if (!buf || len <= 0 || rng->qsize == 0) {
+        return -1;
+    }
+
     int idx = rng->avail_idx++ % rng->vr.size;
 
     //printf("buf: %p, len: %d\n", buf, len);
@@ -166,7 +189,9 @@ int virtio_pci_rng_read(u8 *buf, int len)
             // The device may still own the descriptor. Reset it and rebuild
             // the queue so the next call starts from a consistent state.
             printf("virtio_pci_rng_read: timeout, resetting device\n");
-            virtio_pci_rng_setup();
+            if (virtio_pci_rng_setup()) {
+                virtio_pci_rng_abort();
+            }
             return -1;
         }
     }

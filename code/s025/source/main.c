@@ -79,8 +79,20 @@ void virtio_pci_net_test(void)
 	printf("buf: %p\n", buf);
 	for (int i = 0; i < 16; ++i) {
 		r = virtio_pci_net_tx(buf, sizeof(buf));
-		//printf("r: %d\n", r);
+		if (r < 0) {
+			printf("virtio-pci-net: tx failed\n");
+			return;
+		}
 	}
+
+	// rejected inputs must not reach the device
+	if (virtio_pci_net_tx(NULL, sizeof(buf)) >= 0 ||
+	    virtio_pci_net_tx(buf, 0) >= 0 ||
+	    virtio_pci_net_tx(buf, VIRTIO_NET_PKT_LEN + 1) >= 0) {
+		printf("virtio-pci-net: invalid tx accepted\n");
+		return;
+	}
+
 	printf("done\n");
 
 	// u8 buf2[VIRTIO_NET_PKT_LEN] = { 0 };
@@ -112,11 +124,61 @@ void virtio_pci_rng_test(void)
 		}
 	}
 
+	// rejected inputs must not reach the device
+	if (virtio_pci_rng_read(NULL, sizeof(buf)) >= 0 ||
+	    virtio_pci_rng_read((u8 *)buf, 0) >= 0) {
+		printf("virtio-pci-rng: invalid read accepted\n");
+		return;
+	}
+
 	printf("virtio-pci-rng test passed!\n");
 }
 
 #define DATA_LEN	(SECTOR_SIZE*2)
 #define TEST_CNT  	(16) //(64*1024*1024/DATA_LEN) // 64MB
+
+/*
+ * Requests that must be rejected without touching the device. Because the
+ * driver now returns an error code this doubles as an API contract test.
+ */
+static int blk_negative_tests(int (*rw)(struct blk_buf *), const char *name)
+{
+	u8 buf[SECTOR_SIZE] = { 0 };
+	struct blk_buf req = { 0 };
+	req.data = buf;
+	req.data_len = SECTOR_SIZE;
+	req.is_write = 0;
+
+	req.addr = 1;	// not sector aligned
+	if (rw(&req) == 0) {
+		printf("%s: unaligned request accepted\n", name);
+		return -1;
+	}
+
+	req.addr = 0;
+	req.data_len = 0;	// empty transfer
+	if (rw(&req) == 0) {
+		printf("%s: empty request accepted\n", name);
+		return -1;
+	}
+
+	req.data_len = SECTOR_SIZE;
+	req.data = NULL;	// no data buffer
+	if (rw(&req) == 0) {
+		printf("%s: null data accepted\n", name);
+		return -1;
+	}
+
+	req.data = buf;
+	req.addr = 0xFFFFFE00u;	// aligned, but beyond the device capacity
+	if (rw(&req) == 0) {
+		printf("%s: out-of-range request accepted\n", name);
+		return -1;
+	}
+
+	return 0;
+}
+
 void virtio_pci_blk_test(void)
 {
 	int r = virtio_pci_blk_init();
@@ -125,41 +187,53 @@ void virtio_pci_blk_test(void)
 
 	u8 buf[DATA_LEN] = { 0 };
 	int dlen = DATA_LEN;
-	for (int i = 0; i < dlen; ++i) {
-		buf[i] = i;
-	}
 
 	struct blk_buf req = { 0 };
 	printf("blk test...\n");
 	for (int n = 0; n < TEST_CNT; ++n) {
 		printf("==== n: %d ====\n", n);
+		// use a per-offset pattern so reading the wrong sector is detected
+		for (int i = 0; i < dlen; ++i) {
+			buf[i] = (u8)(i + n);
+		}
+
 		// blk write
 		req.addr = n * dlen;
 		req.data = buf;
 		req.data_len = dlen;
 		req.is_write = 1;
-		virtio_pci_blk_rw(&req);
+		if (virtio_pci_blk_rw(&req) != 0) {
+			printf("pci blk write failed at %d\n", req.addr);
+			return;
+		}
 
 		// reset buf
 		for (int i = 0; i < dlen; ++i) {
 			buf[i] = 0;
 		}
 
-		// blk read
-		req.addr = 0;
+		// blk read (from the same offset that was just written)
+		req.addr = n * dlen;
 		req.data = buf;
 		req.data_len = dlen;
 		req.is_write = 0;
-		virtio_pci_blk_rw(&req);
+		if (virtio_pci_blk_rw(&req) != 0) {
+			printf("pci blk read failed at %d\n", req.addr);
+			return;
+		}
 
 		// check read data
 		for (int j = 0; j < dlen; ++j) {
-			if (buf[j] != (u8)j) {
+			if (buf[j] != (u8)(j + n)) {
 				//printf("buf[%d] = %d\n", j, buf[j]);
 				printf("blk write or read failed\n");
 				return;
 			}
 		}
+	}
+
+	if (blk_negative_tests(virtio_pci_blk_rw, "virtio-pci-blk") < 0) {
+		return;
 	}
 
 	printf("passed!\n");
@@ -194,6 +268,13 @@ void virtio_mmio_rng_test(void)
 		}
 	}
 
+	// rejected inputs must not reach the device
+	if (virtio_rng_read(NULL, sizeof(buf)) >= 0 ||
+	    virtio_rng_read((u8 *)buf, 0) >= 0) {
+		printf("virtio-mmio-rng: invalid read accepted\n");
+		return;
+	}
+
 	printf("virtio-mmio-rng test passed!\n");
 }
 
@@ -205,40 +286,52 @@ void virtio_mmio_blk_test(void)
 
 	u8 buf[DATA_LEN] = { 0 };
 	int dlen = DATA_LEN;
-	for (int i = 0; i < dlen; ++i) {
-		buf[i] = i;
-	}
 
 	struct blk_buf req = { 0 };
 	printf("mmio blk test...\n");
 	for (int n = 0; n < TEST_CNT; ++n) {
 		printf("==== mmio blk %d ====\n", n);
+		// use a per-offset pattern so reading the wrong sector is detected
+		for (int i = 0; i < dlen; ++i) {
+			buf[i] = (u8)(i + n);
+		}
+
 		// blk write
 		req.addr = n * dlen;
 		req.data = buf;
 		req.data_len = dlen;
 		req.is_write = 1;
-		virtio_blk_rw(&req);
+		if (virtio_blk_rw(&req) != 0) {
+			printf("mmio blk write failed at %d\n", req.addr);
+			return;
+		}
 
 		// reset buf
 		for (int i = 0; i < dlen; ++i) {
 			buf[i] = 0;
 		}
 
-		// blk read
-		req.addr = 0;
+		// blk read (from the same offset that was just written)
+		req.addr = n * dlen;
 		req.data = buf;
 		req.data_len = dlen;
 		req.is_write = 0;
-		virtio_blk_rw(&req);
+		if (virtio_blk_rw(&req) != 0) {
+			printf("mmio blk read failed at %d\n", req.addr);
+			return;
+		}
 
 		// check read data
 		for (int j = 0; j < dlen; ++j) {
-			if (buf[j] != (u8)j) {
+			if (buf[j] != (u8)(j + n)) {
 				printf("mmio blk write or read failed\n");
 				return;
 			}
 		}
+	}
+
+	if (blk_negative_tests(virtio_blk_rw, "virtio-mmio-blk") < 0) {
+		return;
 	}
 
 	// verify a clean shutdown followed by a fresh init
@@ -265,6 +358,14 @@ void virtio_mmio_net_test(void)
 			printf("virtio-mmio-net tx failed\n");
 			return;
 		}
+	}
+
+	// rejected inputs must not reach the device
+	if (virtio_net_tx(NULL, sizeof(buf)) >= 0 ||
+	    virtio_net_tx(buf, 0) >= 0 ||
+	    virtio_net_tx(buf, VIRTIO_NET_PKT_LEN + 1) >= 0) {
+		printf("virtio-mmio-net: invalid tx accepted\n");
+		return;
 	}
 
 	printf("virtio-mmio-net test done\n");

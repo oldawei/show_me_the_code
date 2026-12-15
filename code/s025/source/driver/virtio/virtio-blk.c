@@ -109,6 +109,24 @@ static int virtio_blk_setup(void)
     return 0;
 }
 
+static void virtio_blk_abort(void)
+{
+    struct virtio_blk *blk = &gs_virtio_blk;
+
+    // leave the device in a clean, reset state instead of half-configured
+    aplic_disable(APLIC_VIRTIO1_IRQ);
+    set_ext_handler(NULL, APLIC_VIRTIO1_IRQ);
+
+    virtio_mmio_set_status(blk->base, VIRTIO_STAT_FAILED);
+    virtio_mmio_reset_device(blk->base);
+
+    blk->used_idx = 0;
+    blk->avail_idx = 0;
+    for (int i = 0; i < BLK_QSIZE; ++i) {
+        blk->info[i] = NULL;
+    }
+}
+
 int virtio_blk_init(u32 base)
 {
     virtio_mmio_init(base);
@@ -122,7 +140,12 @@ int virtio_blk_init(u32 base)
     }
 
     gs_virtio_blk.base = base;
-    return virtio_blk_setup();
+
+    int r = virtio_blk_setup();
+    if (r) {
+        virtio_blk_abort();
+    }
+    return r;
 }
 
 void virtio_blk_cfg(u32 base)
@@ -151,11 +174,17 @@ void virtio_blk_cfg(u32 base)
     printf("blk_size: %d\n", cfg->blk_size);
 }
 
-void virtio_blk_rw(struct blk_buf *b)
+int virtio_blk_rw(struct blk_buf *b)
 {
     int idx[3];
     int qnum = 0;
     struct virtio_blk *blk = &gs_virtio_blk;
+
+    if (!b || !b->data || blk->qsize == 0) {
+        printf("virtio_blk_rw: null request or device not ready!\n");
+        return -1;
+    }
+
     u64 sector = (u64)b->addr / SECTOR_SIZE;
     u64 sector_end = ((u64)b->addr + b->data_len) / SECTOR_SIZE;
 
@@ -163,7 +192,7 @@ void virtio_blk_rw(struct blk_buf *b)
     if ((b->addr % SECTOR_SIZE) || (b->data_len == 0) ||
         (b->data_len % SECTOR_SIZE) || (sector_end > blk->capacity)) {
         printf("virtio_blk_rw: invalid addr/len!\n");
-        return;
+        return -1;
     }
 
     for (int i = 0; i < 3; ++i) {
@@ -208,12 +237,15 @@ void virtio_blk_rw(struct blk_buf *b)
             // (about to die) call frame through blk->info[].
             printf("virtio_blk_rw: timeout, resetting device\n");
             b->flag = 0;
-            virtio_blk_setup();
-            return;
+            if (virtio_blk_setup()) {
+                virtio_blk_abort();
+            }
+            return -1;
         }
     }
     blk->info[idx[0]] = NULL;
     //printf("virtio_blk_rw done, b->flag: %d\n", b->flag);
+    return 0;
 }
 
 int virtio_blk_intr(int irq)

@@ -130,6 +130,23 @@ static int virtio_net_setup(void)
     return 0;
 }
 
+static void virtio_net_abort(void)
+{
+    struct virtio_net *net = &gs_virtio_net;
+
+    // leave the device in a clean, reset state instead of half-configured
+    aplic_disable(APLIC_VIRTIO2_IRQ);
+    set_ext_handler(NULL, APLIC_VIRTIO2_IRQ);
+
+    virtio_mmio_set_status(net->base, VIRTIO_STAT_FAILED);
+    virtio_mmio_reset_device(net->base);
+
+    net->rx_used_idx = 0;
+    net->rx_avail_idx = 0;
+    net->tx_used_idx = 0;
+    net->tx_avail_idx = 0;
+}
+
 int virtio_net_init(u32 base)
 {
     virtio_mmio_init(base);
@@ -147,7 +164,12 @@ int virtio_net_init(u32 base)
     }
 
     gs_virtio_net.base = base;
-    return virtio_net_setup();
+
+    int r = virtio_net_setup();
+    if (r) {
+        virtio_net_abort();
+    }
+    return r;
 }
 
 void virtio_net_cfg(u32 base)
@@ -188,6 +210,11 @@ int virtio_net_tx(u8 *buf, int buf_len)
     int qnum = 1;
     struct virtio_net *net = &gs_virtio_net;
 
+    if (!buf || buf_len <= 0 || buf_len > VIRTIO_NET_PKT_LEN || net->qsize == 0) {
+        printf("virtio_net_tx: invalid buffer or device not ready!\n");
+        return -1;
+    }
+
     idx[0] = net->tx_avail_idx++ % net->tx_vr.size;
     idx[1] = net->tx_avail_idx++ % net->tx_vr.size;
 
@@ -222,15 +249,17 @@ int virtio_net_tx(u8 *buf, int buf_len)
             // and rebuild both queues; otherwise tx_used_idx and the used
             // ring fall out of step and the next call reads a stale entry.
             printf("virtio_net_tx: timeout, resetting device\n");
-            virtio_net_setup();
+            if (virtio_net_setup()) {
+                virtio_net_abort();
+            }
             return -1;
         }
     }
     //printf("virtio_rng_read done, b: %p\n", buf);
 
-    int rlen = net->tx_vr.used->ring[net->tx_used_idx % net->tx_vr.size].len;
+    // consume the used entry; for TX the device reports a zero length
     net->tx_used_idx += 1;
-    return rlen;
+    return 0;
 }
 
 int virtio_net_rx(u8 *buf)

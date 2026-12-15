@@ -162,13 +162,33 @@ static int virtio_pci_net_setup(void)
     return 0;
 }
 
+static void virtio_pci_net_abort(void)
+{
+    struct virtio_net *net = &gs_virtio_net;
+
+    // stop msi-x delivery and leave the device cleanly reset
+    pci_msix_close(&gs_virtio_net_hw.msix);
+    virtio_pci_set_status(&gs_virtio_net_hw, VIRTIO_STAT_FAILED);
+    virtio_pci_set_status(&gs_virtio_net_hw, 0);
+
+    net->rx_used_idx = 0;
+    net->rx_avail_idx = 0;
+    net->tx_used_idx = 0;
+    net->tx_avail_idx = 0;
+}
+
 int virtio_pci_net_init(void)
 {
     int rc = virtio_pci_net_probe();
     if (rc) {
         return rc;
     }
-    return virtio_pci_net_setup();
+
+    rc = virtio_pci_net_setup();
+    if (rc) {
+        virtio_pci_net_abort();
+    }
+    return rc;
 }
 
 void virtio_pci_net_cfg(void)
@@ -207,6 +227,11 @@ int virtio_pci_net_tx(u8 *buf, int buf_len)
     int qnum = 1;
     struct virtio_net *net = &gs_virtio_net;
 
+    if (!buf || buf_len <= 0 || buf_len > VIRTIO_NET_PKT_LEN || net->qsize == 0) {
+        printf("virtio_pci_net_tx: invalid buffer or device not ready!\n");
+        return -1;
+    }
+
     idx[0] = net->tx_avail_idx++ % net->tx_vr.size;
     idx[1] = net->tx_avail_idx++ % net->tx_vr.size;
 
@@ -241,15 +266,17 @@ int virtio_pci_net_tx(u8 *buf, int buf_len)
             // and rebuild both queues; otherwise tx_used_idx and the used
             // ring fall out of step and the next call reads a stale entry.
             printf("virtio_pci_net_tx: timeout, resetting device\n");
-            virtio_pci_net_setup();
+            if (virtio_pci_net_setup()) {
+                virtio_pci_net_abort();
+            }
             return -1;
         }
     }
     //printf("virtio_rng_read done, b: %p\n", buf);
 
-    int rlen = net->tx_vr.used->ring[net->tx_used_idx % net->tx_vr.size].len;
+    // consume the used entry; for TX the device reports a zero length
     net->tx_used_idx += 1;
-    return rlen;
+    return 0;
 }
 
 int virtio_pci_net_rx(u8 *buf)

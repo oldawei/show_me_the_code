@@ -101,6 +101,18 @@ static int virtio_rng_setup(void)
     return 0;
 }
 
+static void virtio_rng_abort(void)
+{
+    struct virtio_rng *rng = &gs_virtio_rng;
+
+    // leave the device in a clean, reset state instead of half-configured
+    virtio_mmio_set_status(rng->base, VIRTIO_STAT_FAILED);
+    virtio_mmio_reset_device(rng->base);
+
+    rng->used_idx = 0;
+    rng->avail_idx = 0;
+}
+
 int virtio_rng_init(u32 base)
 {
     virtio_mmio_init(base);
@@ -114,13 +126,23 @@ int virtio_rng_init(u32 base)
     }
 
     gs_virtio_rng.base = base;
-    return virtio_rng_setup();
+
+    int r = virtio_rng_setup();
+    if (r) {
+        virtio_rng_abort();
+    }
+    return r;
 }
 
 int virtio_rng_read(u8 *buf, int len)
 {
     int qnum = 0;
     struct virtio_rng *rng = &gs_virtio_rng;
+
+    if (!buf || len <= 0 || rng->qsize == 0) {
+        return -1;
+    }
+
     int idx = rng->avail_idx++ % rng->vr.size;
 
     //printf("buf: %p, len: %d\n", buf, len);
@@ -146,7 +168,9 @@ int virtio_rng_read(u8 *buf, int len)
             // The device may still own the descriptor. Reset it and rebuild
             // the queue so the next call starts from a consistent state.
             printf("virtio_rng_read: timeout, resetting device\n");
-            virtio_rng_setup();
+            if (virtio_rng_setup()) {
+                virtio_rng_abort();
+            }
             return -1;
         }
     }
