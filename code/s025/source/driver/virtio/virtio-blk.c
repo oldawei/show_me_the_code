@@ -23,6 +23,7 @@ static int virtio_blk_setup(void)
     // drop any bookkeeping left over from a previous (possibly wedged) run
     blk->done = 0;
     blk->irq_count = 0;
+    blk->features = 0;
     blk->used_idx = 0;
     blk->avail_idx = 0;
 
@@ -39,11 +40,11 @@ static int virtio_blk_setup(void)
     virtio_mmio_set_status(base, status);
 
     // negotiate features: only accept what this driver actually implements.
-    // The driver implements basic read/write only, so VIRTIO_F_VERSION_1 is
-    // the sole feature it can safely acknowledge.
+    // FLUSH is implemented on top of the same request queue; everything
+    // else is left to the device's defaults.
     u64 device_features = virtio_mmio_get_host_features(base);
     printf("device features: 0x%016llx\n", device_features);
-    u64 features = (1ULL << VIRTIO_F_VERSION_1);
+    u64 features = (1ULL << VIRTIO_F_VERSION_1) | (1ULL << VIRTIO_BLK_F_FLUSH);
     features &= device_features;
     if (!(features & (1ULL << VIRTIO_F_VERSION_1))) {
         printf("virtio blk: VIRTIO_F_VERSION_1 not supported\n");
@@ -51,6 +52,7 @@ static int virtio_blk_setup(void)
     }
     printf("driver features: 0x%016llx\n", features);
     virtio_mmio_set_guest_features(base, features);
+    blk->features = features;
 
     // tell device that feature negotiation is complete.
     status |= VIRTIO_STAT_FEATURES_OK;
@@ -121,6 +123,7 @@ static void virtio_blk_abort(void)
 
     blk->done = 0;
     blk->irq_count = 0;
+    blk->features = 0;
     blk->used_idx = 0;
     blk->avail_idx = 0;
 }
@@ -319,6 +322,99 @@ int virtio_blk_rw_poll(struct blk_buf *b)
     return virtio_blk_complete(idx0);
 }
 
+/*
+ * Submit a FLUSH request (header + status descriptors, no data).
+ * Returns 1 when submitted, 0 when the device did not offer FLUSH (nothing
+ * to do), -1 when the device is not ready.
+ */
+static int virtio_blk_flush_submit(int poll, int *idx0)
+{
+    struct virtio_blk *blk = &gs_virtio_blk;
+    int idx[2];
+
+    if (blk->qsize == 0) {
+        return -1;
+    }
+    if (!(blk->features & (1ULL << VIRTIO_BLK_F_FLUSH))) {
+        return 0;
+    }
+
+    virtio_vring_set_interrupt(&blk->vr, !poll);
+
+    idx[0] = blk->avail_idx++ % blk->vr.size;
+    idx[1] = blk->avail_idx++ % blk->vr.size;
+
+    struct virtio_blk_req *req = &blk->ops[idx[0]];
+    req->type = VIRTIO_BLK_T_FLUSH;
+    req->reserved = 0;
+    req->sector = 0;
+
+    virtio_vring_fill_desc(blk->vr.desc + idx[0], (u32)req, sizeof(struct virtio_blk_req),
+            VRING_DESC_F_NEXT, idx[1]);
+
+    blk->status[idx[0]] = 0xff; // device writes 0 on success
+    virtio_vring_fill_desc(blk->vr.desc + idx[1], (u32)&blk->status[idx[0]], 1,
+            VRING_DESC_F_WRITE, 0);
+
+    virtio_vring_add_avail(blk->vr.avail, idx[0], blk->vr.size);
+    virtio_mmio_set_notify(blk->base, 0);
+
+    *idx0 = idx[0];
+    return 1;
+}
+
+static int virtio_blk_flush_common(int poll)
+{
+    struct virtio_blk *blk = &gs_virtio_blk;
+    int idx0;
+
+    blk->done = 0;
+    int rc = virtio_blk_flush_submit(poll, &idx0);
+    if (rc == 0) {
+        return 0;   // platform does not offer FLUSH, nothing to do
+    }
+    if (rc < 0) {
+        return -1;
+    }
+
+    if (poll) {
+        volatile u16 *pusr_idx = &blk->vr.used->idx;
+        u32 start = rdtime();
+        while (blk->used_idx == *pusr_idx) {
+            if (rdtime() - start > VIRTIO_TIMEOUT_TICKS) {
+                printf("virtio_blk_flush_poll: timeout, resetting device\n");
+                if (virtio_blk_setup()) {
+                    virtio_blk_abort();
+                }
+                return -1;
+            }
+        }
+    } else {
+        u32 start = rdtime();
+        while (!blk->done) {
+            if (rdtime() - start > VIRTIO_TIMEOUT_TICKS) {
+                printf("virtio_blk_flush: timeout, resetting device\n");
+                if (virtio_blk_setup()) {
+                    virtio_blk_abort();
+                }
+                return -1;
+            }
+        }
+    }
+
+    return virtio_blk_complete(idx0);
+}
+
+int virtio_blk_flush(void)
+{
+    return virtio_blk_flush_common(0);
+}
+
+int virtio_blk_flush_poll(void)
+{
+    return virtio_blk_flush_common(1);
+}
+
 int virtio_blk_intr(int irq)
 {
     struct virtio_blk *blk = &gs_virtio_blk;
@@ -340,6 +436,11 @@ int virtio_blk_intr(int irq)
 int virtio_blk_close(void)
 {
     struct virtio_blk *blk = &gs_virtio_blk;
+
+    // best effort: push cached writes to the backing store first
+    if (blk->qsize) {
+        (void)virtio_blk_flush();
+    }
 
     /* stop interrupts before tearing the queue down */
     aplic_disable(APLIC_VIRTIO1_IRQ);

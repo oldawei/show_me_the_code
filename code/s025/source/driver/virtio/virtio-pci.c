@@ -336,40 +336,6 @@ void virtio_pci_set_status(virtio_pci_hw_t *hw, u8 status)
     PCI_REG8(&cfg->device_status) = status;
 }
 
-int virtio_pci_negotiate_driver_features(virtio_pci_hw_t *hw, u64 features)
-{
-    int status;
-	u64 device_features = 0;
-
-	/* Negotiate features */
-	device_features = virtio_pci_get_device_features(hw);
-	if (!(device_features & (1ULL << VIRTIO_F_VERSION_1))) {
-		printf("Device does not support virtio 1.0 %llx\n", device_features);
-		return -1;
-	}
-
-	//if (device_features & VIRTIO_F_ACCESS_PLATFORM)
-	//	features |= VIRTIO_F_ACCESS_PLATFORM;
-
-	virtio_pci_set_driver_features(hw, features);
-	device_features = virtio_pci_get_device_features(hw);
-	if ((device_features & features) != features) {
-		printf("Features error %llx\n", features);
-		return -2;
-	}
-
-	status = virtio_pci_get_status(hw);
-	status |= VIRTIO_STAT_FEATURES_OK;
-	virtio_pci_set_status(hw, status);
-
-	/* Read back to verify the FEATURES_OK bit */
-	status = virtio_pci_get_status(hw);
-	if ((status & VIRTIO_STAT_FEATURES_OK) != VIRTIO_STAT_FEATURES_OK)
-		return -3;
-
-	return 0;
-}
-
 void virtio_pci_print_common_cfg(virtio_pci_hw_t *hw)
 {
 #if VIRTIO_DEBUG
@@ -393,64 +359,3 @@ void virtio_pci_print_common_cfg(virtio_pci_hw_t *hw)
 #endif
 }
 
-u32 virtio_pci_get_config(virtio_pci_hw_t *hw, int offset, int size)
-{
-    u32 val = 0;
-
-    if (hw->device_cfg == NULL) {
-        return 0;   // device has no device-specific config
-    }
-
-    u32 addr = (u32)hw->device_cfg;
-
-    switch (size) {
-	case 1:
-		val = PCI_REG8(addr + offset);
-		break;
-	case 2:
-		val = PCI_REG16(addr + offset);
-		break;
-	case 4:
-		val = PCI_REG32(addr + offset);
-		break;
-	}
-
-	return val;
-}
-
-int virtio_pci_setup_queue(virtio_pci_hw_t *hw, struct vring *vr)
-{
-    u16 notify_off;
-    u32 desc_addr, avail_addr, used_addr;
-    struct virtio_pci_common_cfg *cfg = hw->common_cfg;
-
-	desc_addr = (u32)vr->desc;
-	avail_addr = (u32)vr->avail;
-	used_addr = (u32)vr->used;
-
-    PCI_REG16(&cfg->queue_select) = vr->qid;
-    dsb();
-    PCI_REG16(&cfg->queue_size) = vr->size;
-    PCI_REG32(&cfg->queue_desc_lo) = desc_addr;
-    PCI_REG32(&cfg->queue_desc_hi) = 0;
-    PCI_REG32(&cfg->queue_avail_lo) = avail_addr;
-    PCI_REG32(&cfg->queue_avail_hi) = 0;
-    PCI_REG32(&cfg->queue_used_lo) = used_addr;
-    PCI_REG32(&cfg->queue_used_hi) = 0;
-    dsb();
-
-    notify_off = PCI_REG16(&cfg->queue_notify_off);
-    vr->notify_addr = (void *)((u8 *)hw->notify_cfg +
-				notify_off * hw->notify_off_multiplier);
-
-    PCI_REG16(&cfg->queue_enable) = 1;
-
-	printf("queue %u addresses:\n", vr->qid);
-	printf("\t desc_addr: 0x%08x\n", desc_addr);
-	printf("\t aval_addr: 0x%08x\n", avail_addr);
-	printf("\t used_addr: 0x%08x\n", used_addr);
-	printf("\t notify addr: %p (notify offset: %u)\n",
-		vr->notify_addr, notify_off);
-
-	return 0;
-}

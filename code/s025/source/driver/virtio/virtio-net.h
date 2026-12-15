@@ -100,6 +100,7 @@ struct virtio_net {
 	struct vring tx_vr;
 	u32 base;	// transport base address
 	u32 qsize;	// queue0 size
+	u64 features;	// negotiated driver features
     volatile u16 tx_done;	// interrupt-mode tx completion flag
     u16 rx_used_idx;
 	u16 rx_avail_idx;

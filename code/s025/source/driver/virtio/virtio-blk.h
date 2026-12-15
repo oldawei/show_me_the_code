@@ -70,6 +70,7 @@ struct virtio_blk {
     struct vring vr;
 	u32 base;	// transport base address
 	u64 capacity;	// device capacity in 512-byte sectors
+	u64 features;	// negotiated driver features
 	u32 qsize;	// queue0 size
     volatile u16 done;	// interrupt-mode completion flag
     volatile u32 irq_count;	// completion interrupts seen (test/diagnostic)
@@ -88,6 +89,9 @@ int virtio_blk_init(u32 base);
 void virtio_blk_cfg(u32 base);
 int virtio_blk_rw(struct blk_buf *b);
 int virtio_blk_rw_poll(struct blk_buf *b);
+/* push cached writes to the backing store (no-op unless FLUSH is offered) */
+int virtio_blk_flush(void);
+int virtio_blk_flush_poll(void);
 u32 virtio_blk_irq_count(void);
 int virtio_blk_intr(int irq);
 int virtio_blk_close(void);

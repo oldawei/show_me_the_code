@@ -275,6 +275,12 @@ void virtio_pci_blk_test(void)
 		return;
 	}
 
+	// FLUSH is negotiated; both completion interfaces must handle it
+	if (virtio_pci_blk_flush() != 0 || virtio_pci_blk_flush_poll() != 0) {
+		printf("pci blk flush failed\n");
+		return;
+	}
+
 	// verify a clean shutdown followed by a fresh init: the probe result
 	// (BARs, MSI-X irq numbers) must be reused, only MSI-X is re-armed
 	if (virtio_pci_blk_close() || virtio_pci_blk_init() < 0) {
@@ -439,6 +445,12 @@ void virtio_mmio_blk_test(void)
 
 	if (blk_negative_tests(virtio_blk_rw, "virtio-mmio-blk") < 0 ||
 	    blk_negative_tests(virtio_blk_rw_poll, "virtio-mmio-blk-poll") < 0) {
+		return;
+	}
+
+	// FLUSH is negotiated; both completion interfaces must handle it
+	if (virtio_blk_flush() != 0 || virtio_blk_flush_poll() != 0) {
+		printf("mmio blk flush failed\n");
 		return;
 	}
 

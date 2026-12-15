@@ -23,6 +23,7 @@ static int virtio_net_setup(void)
     u32 base = net->base;
 
     // drop any bookkeeping left over from a previous (possibly wedged) run
+    net->features = 0;
     net->tx_done = 0;
     net->rx_used_idx = 0;
     net->rx_avail_idx = 0;
@@ -42,11 +43,12 @@ static int virtio_net_setup(void)
     virtio_mmio_set_status(base, status);
 
     // negotiate features: build a driver-supported mask (bit indices!) and
-    // only accept bits the device actually offers.
+    // only accept bits the device actually offers. VIRTIO_NET_F_MTU is not
+    // negotiated: the rx buffers are sized for one 1514-byte frame and the
+    // driver does not support jumbo frames.
     u64 device_features = virtio_mmio_get_host_features(base);
     printf("device features: 0x%016llx\n", device_features);
-    u64 features = (1ULL << VIRTIO_NET_F_MTU) |
-                   (1ULL << VIRTIO_NET_F_MAC) |
+    u64 features = (1ULL << VIRTIO_NET_F_MAC) |
                    (1ULL << VIRTIO_NET_F_STATUS) |
                    (1ULL << VIRTIO_F_VERSION_1);
     features &= device_features;
@@ -56,6 +58,7 @@ static int virtio_net_setup(void)
     }
     printf("driver features: 0x%016llx\n", features);
     virtio_mmio_set_guest_features(base, features);
+    net->features = features;
 
     // tell device that feature negotiation is complete.
     status |= VIRTIO_STAT_FEATURES_OK;
@@ -142,6 +145,7 @@ static void virtio_net_abort(void)
     virtio_mmio_set_status(net->base, VIRTIO_STAT_FAILED);
     virtio_mmio_reset_device(net->base);
 
+    net->features = 0;
     net->tx_done = 0;
     net->rx_used_idx = 0;
     net->rx_avail_idx = 0;
@@ -176,6 +180,7 @@ int virtio_net_init(u32 base)
 
 void virtio_net_cfg(u32 base)
 {
+    struct virtio_net *net = &gs_virtio_net;
     volatile struct virtio_net_config *cfg =
             (volatile struct virtio_net_config *)(base + VIRTIO_MMIO_CONFIG);
     struct virtio_net_config sc;
@@ -194,16 +199,14 @@ void virtio_net_cfg(u32 base)
         dsb();
     } while (gen != virtio_mmio_read_reg(base, VIRTIO_MMIO_CONFIG_GENERATION));
 
+    // the other config fields are only valid when their feature is
+    // negotiated (MTU, MQ, SPEED_DUPLEX, RSS), which this driver does not
+    // negotiate, so reading them would just show stale/garbage values
     printf("mac: %02x:%02x:%02x:%02x:%02x:%02x\n", sc.mac[0], sc.mac[1], sc.mac[2],
             sc.mac[3], sc.mac[4], sc.mac[5]);
-    printf("status: %d\n", sc.status);
-    printf("max_virtqueue_pairs: %d\n", sc.max_virtqueue_pairs);
-    printf("mtu: %d\n", sc.mtu);
-    printf("speed: %d\n", sc.speed);
-    printf("duplex: %d\n", sc.duplex);
-    printf("rss_max_key_size: %d\n", sc.rss_max_key_size);
-    printf("rss_max_indirection_table_length: %d\n", sc.rss_max_indirection_table_length);
-    printf("supported_hash_types: %d\n", sc.supported_hash_types);
+    if (net->features & (1ULL << VIRTIO_NET_F_STATUS)) {
+        printf("status: %d\n", sc.status);
+    }
 }
 
 /*
@@ -337,6 +340,8 @@ int virtio_net_rx(u8 *buf)
         printf("virtio_net_rx: bad id %d\n", idx);
         return 0;
     }
+    // VIRTIO_NET_F_MRG_RXBUF is not negotiated: the rx header is 10 bytes
+    // and each used entry holds exactly one packet
     int rlen = (int)net->rx_vr.used->ring[nn].len - (int)sizeof(struct virtio_net_txhdr);
     if (rlen < 0) {
         rlen = 0;
@@ -396,6 +401,7 @@ int virtio_net_close(void)
     // reset device
     virtio_mmio_reset_device(net->base);
 
+    net->features = 0;
     net->tx_done = 0;
     net->rx_used_idx = 0;
     net->rx_avail_idx = 0;

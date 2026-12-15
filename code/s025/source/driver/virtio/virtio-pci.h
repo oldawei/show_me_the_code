@@ -120,9 +120,6 @@ void virtio_pci_set_config_msix(virtio_pci_hw_t *hw, u16 msix_vector);
 u32 virtio_pci_clear_isr(virtio_pci_hw_t *hw);
 u8 virtio_pci_get_status(virtio_pci_hw_t *hw);
 void virtio_pci_set_status(virtio_pci_hw_t *hw, u8 status);
-int virtio_pci_negotiate_driver_features(virtio_pci_hw_t *hw, u64 features);
-u32 virtio_pci_get_config(virtio_pci_hw_t *hw, int offset, int size);
-int virtio_pci_setup_queue(virtio_pci_hw_t *hw, struct vring *vr);
 void virtio_pci_print_common_cfg(virtio_pci_hw_t *hw);
 
 #endif /* VIRTIO_PCI_H_ */
