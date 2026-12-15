@@ -56,6 +56,7 @@ struct pci_msix {
     int irq_num;
     int irq_used;   /* number of vectors actually given an irq */
     u32 irq_base;   /* first irq number handed to this function, 0 if none */
+    u32 cap_pos;    /* config-space offset of the MSI-X capability */
     u32 tbl_addr;
     u32 pba_addr;
 };

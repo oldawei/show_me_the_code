@@ -16,14 +16,20 @@ static struct virtio_blk gs_virtio_blk = { 0 };
 static trap_handler_fn gs_blk_msix_handler[] = {
     virtio_pci_blk_cfg_isr,
     virtio_pci_blk_intr };
+static u32 gs_blk_pci_base = 0;
+static int gs_blk_probed = 0;
 
 /*
  * Locate the PCI function and map its capability BARs. Runs once: doing this
- * again for recovery would re-program the BARs and allocate a new MSI-X
- * interrupt range every time.
+ * again would re-program the BARs and allocate a new MSI-X interrupt range.
+ * A later *_init() re-arms the cached MSI-X setup instead.
  */
 static int virtio_pci_blk_probe(void)
 {
+    if (gs_blk_probed) {
+        return 0;
+    }
+
     u32 pci_base = pci_device_probe(0x1af4, 0x1001);
     if (!pci_base) {
         printf("virtion-blk-pci device not found!\n");
@@ -37,6 +43,9 @@ static int virtio_pci_blk_probe(void)
         return rc;
     }
     virtio_pci_print_common_cfg(&gs_virtio_blk_hw);
+
+    gs_blk_pci_base = pci_base;
+    gs_blk_probed = 1;
     return 0;
 }
 
@@ -153,9 +162,17 @@ static void virtio_pci_blk_abort(void)
 
 int virtio_pci_blk_init(void)
 {
+    int was_probed = gs_blk_probed;
+
     int rc = virtio_pci_blk_probe();
     if (rc) {
         return rc;
+    }
+
+    if (was_probed) {
+        // coming back from *_close(): handlers were detached, re-arm them
+        virtio_pci_msix_rearm(&gs_virtio_blk_hw, gs_blk_pci_base, gs_blk_msix_handler,
+                sizeof(gs_blk_msix_handler) / sizeof(gs_blk_msix_handler[0]));
     }
 
     rc = virtio_pci_blk_setup();
@@ -170,6 +187,13 @@ void virtio_pci_blk_cfg(void)
     volatile struct virtio_blk_cfg *cfg = (volatile struct virtio_blk_cfg *)gs_virtio_blk_hw.device_cfg;
     u64 capacity;
     u32 gen;
+
+    // virtio-blk always has a device config; without it capacity is unknown
+    // and every request would be rejected by the range check
+    if (cfg == NULL) {
+        printf("virtio-blk-pci: no device config capability\n");
+        return;
+    }
 
     // re-read until the config generation is stable (VirtIO 1.0 4.2.3)
     do {

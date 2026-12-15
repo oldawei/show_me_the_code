@@ -246,8 +246,11 @@ void pci_set_msix(struct pci_msix *msix, u32 pci_base, u32 pos, trap_handler_fn 
 
     msix->bar_num = msix_bar;
     msix->irq_num = irq_num;
+    msix->cap_pos = pos;
+    // on a re-arm (after *_close) reuse the irq numbers already assigned to
+    // this function instead of consuming new ones
+    u32 reuse_base = msix->irq_base;
     msix->irq_used = 0;
-    msix->irq_base = 0;
     msix->tbl_addr = tbl_addr;
     msix->pba_addr = pba_addr;
 
@@ -261,7 +264,8 @@ void pci_set_msix(struct pci_msix *msix, u32 pci_base, u32 pos, trap_handler_fn 
             continue;
         }
 
-        u32 irq = pci_alloc_irq_number();
+        u32 irq = reuse_base ? (reuse_base + (u32)msix->irq_used)
+                             : pci_alloc_irq_number();
         if (irq == 0) {
             printf("pci: out of msi-x irq slots, vector %d left masked\n", i);
             tbl[i].ctrl = 1;
@@ -303,8 +307,7 @@ void pci_msix_close(struct pci_msix *msix)
         set_ext_handler(NULL, irq);
     }
 
-    msix->irq_base = 0;
-    msix->irq_used = 0;
+    // keep irq_base/irq_used: a later pci_set_msix() re-arm reuses them
 }
 
 u32 pci_alloc_irq_number(void)

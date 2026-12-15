@@ -19,14 +19,19 @@ static trap_handler_fn gs_net_msix_handler[] = {
     virtio_pci_net_intr,
     virtio_pci_net_tx_isr,
     NULL };
+static u32 gs_net_pci_base = 0;
+static int gs_net_probed = 0;
 
 /*
- * Locate the PCI function and map its capability BARs. Runs once: doing this
- * again for recovery would re-program the BARs and allocate a new MSI-X
- * interrupt range every time.
+ * Locate the PCI function and map its capability BARs. Runs once; a later
+ * *_init() re-arms the cached MSI-X setup instead of re-probing.
  */
 static int virtio_pci_net_probe(void)
 {
+    if (gs_net_probed) {
+        return 0;
+    }
+
     u32 pci_base = pci_device_probe(0x1af4, 0x1000);
     if (!pci_base) {
         printf("virtion-net-pci device not found!\n");
@@ -40,6 +45,9 @@ static int virtio_pci_net_probe(void)
         return rc;
     }
     virtio_pci_print_common_cfg(&gs_virtio_net_hw);
+
+    gs_net_pci_base = pci_base;
+    gs_net_probed = 1;
     return 0;
 }
 
@@ -181,9 +189,17 @@ static void virtio_pci_net_abort(void)
 
 int virtio_pci_net_init(void)
 {
+    int was_probed = gs_net_probed;
+
     int rc = virtio_pci_net_probe();
     if (rc) {
         return rc;
+    }
+
+    if (was_probed) {
+        // coming back from *_close(): handlers were detached, re-arm them
+        virtio_pci_msix_rearm(&gs_virtio_net_hw, gs_net_pci_base, gs_net_msix_handler,
+                sizeof(gs_net_msix_handler) / sizeof(gs_net_msix_handler[0]));
     }
 
     rc = virtio_pci_net_setup();
@@ -198,6 +214,12 @@ void virtio_pci_net_cfg(void)
     volatile struct virtio_net_config *cfg = (volatile struct virtio_net_config *)gs_virtio_net_hw.device_cfg;
     struct virtio_net_config sc;
     u32 gen;
+
+    // the device config is optional; without it there is no mac/mtu to show
+    if (cfg == NULL) {
+        printf("virtio-net-pci: no device config capability\n");
+        return;
+    }
 
     // copy the config only when the generation counter stayed stable
     do {

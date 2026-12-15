@@ -30,6 +30,17 @@ static void *get_cfg_addr(u32 pci_base, struct virtio_pci_cap *cap)
     return (void *)((pci_config_read32(reg) & 0xFFFFFFF0) + cap->offset);
 }
 
+int virtio_pci_msix_rearm(virtio_pci_hw_t *hw, u32 pci_base, trap_handler_fn *msix_isr, int isr_cnt)
+{
+    if (hw->msix.cap_pos == 0) {
+        return -1;
+    }
+
+    // reuses the irq numbers cached in hw->msix, so this is idempotent
+    pci_set_msix(&hw->msix, pci_base, hw->msix.cap_pos, msix_isr, isr_cnt);
+    return 0;
+}
+
 int virtio_pci_read_caps(virtio_pci_hw_t *hw, u32 pci_base, trap_handler_fn *msix_isr, int isr_cnt)
 {
     struct virtio_pci_cap cap;
@@ -116,8 +127,10 @@ next:
 		pos = cap.cap_next;
     }
 
+    // device_cfg is optional: devices without a device-specific config
+    // (e.g. virtio-rng) may omit that capability entirely
     if (hw->common_cfg == NULL || hw->notify_cfg == NULL ||
-	    hw->device_cfg == NULL    || hw->isr_cfg == NULL) {
+	    hw->isr_cfg == NULL) {
 		printf("no modern virtio pci device found.\n");
 		return -1;
 	}
@@ -383,6 +396,11 @@ void virtio_pci_print_common_cfg(virtio_pci_hw_t *hw)
 u32 virtio_pci_get_config(virtio_pci_hw_t *hw, int offset, int size)
 {
     u32 val = 0;
+
+    if (hw->device_cfg == NULL) {
+        return 0;   // device has no device-specific config
+    }
+
     u32 addr = (u32)hw->device_cfg;
 
     switch (size) {

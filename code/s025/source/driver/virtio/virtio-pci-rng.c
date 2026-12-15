@@ -15,14 +15,19 @@ static struct virtio_rng gs_virtio_rng = { 0 };
 static trap_handler_fn gs_rng_msix_handler[] = {
     virtio_pci_rng_cfg_isr,
     virtio_pci_rng_intr };
+static u32 gs_rng_pci_base = 0;
+static int gs_rng_probed = 0;
 
 /*
- * Locate the PCI function and map its capability BARs. Runs once: doing this
- * again for recovery would re-program the BARs and allocate a new MSI-X
- * interrupt range every time.
+ * Locate the PCI function and map its capability BARs. Runs once; a later
+ * *_init() re-arms the cached MSI-X setup instead of re-probing.
  */
 static int virtio_pci_rng_probe(void)
 {
+    if (gs_rng_probed) {
+        return 0;
+    }
+
     u32 pci_base = pci_device_probe(0x1af4, 0x1005);
     if (!pci_base) {
         printf("virtion-rng-pci device not found!\n");
@@ -36,6 +41,9 @@ static int virtio_pci_rng_probe(void)
         return rc;
     }
     virtio_pci_print_common_cfg(&gs_virtio_rng_hw);
+
+    gs_rng_pci_base = pci_base;
+    gs_rng_probed = 1;
     return 0;
 }
 
@@ -151,9 +159,17 @@ static void virtio_pci_rng_abort(void)
 
 int virtio_pci_rng_init(void)
 {
+    int was_probed = gs_rng_probed;
+
     int rc = virtio_pci_rng_probe();
     if (rc) {
         return rc;
+    }
+
+    if (was_probed) {
+        // coming back from *_close(): handlers were detached, re-arm them
+        virtio_pci_msix_rearm(&gs_virtio_rng_hw, gs_rng_pci_base, gs_rng_msix_handler,
+                sizeof(gs_rng_msix_handler) / sizeof(gs_rng_msix_handler[0]));
     }
 
     rc = virtio_pci_rng_setup();

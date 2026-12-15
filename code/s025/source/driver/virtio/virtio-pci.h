@@ -94,6 +94,12 @@ enum virtio_msix_status {
 	VIRTIO_MSIX_ENABLED = 2
 };
 
+/*
+ * Re-enable MSI-X for an already probed function (after *_close() detached
+ * the handlers) using the capability position and irq numbers cached by
+ * the first virtio_pci_read_caps() / pci_set_msix().
+ */
+int virtio_pci_msix_rearm(virtio_pci_hw_t *hw, u32 pci_base, trap_handler_fn *msix_isr, int isr_cnt);
 int virtio_pci_read_caps(virtio_pci_hw_t *hw, u32 pci_base, trap_handler_fn *msix_isr, int isr_cnt);
 u64 virtio_pci_get_device_features(virtio_pci_hw_t *hw);
 u64 virtio_pci_get_driver_features(virtio_pci_hw_t *hw);

@@ -275,6 +275,44 @@ void virtio_pci_blk_test(void)
 		return;
 	}
 
+	// verify a clean shutdown followed by a fresh init: the probe result
+	// (BARs, MSI-X irq numbers) must be reused, only MSI-X is re-armed
+	if (virtio_pci_blk_close() || virtio_pci_blk_init() < 0) {
+		printf("pci blk close/reinit failed\n");
+		return;
+	}
+
+	// one more request on the re-armed device
+	for (int i = 0; i < dlen; ++i) {
+		buf[i] = (u8)(i + 0xA5);
+	}
+	req.addr = 0;
+	req.data = buf;
+	req.data_len = dlen;
+	req.is_write = 1;
+	if (virtio_pci_blk_rw(&req) != 0) {
+		printf("pci blk post-reinit write failed\n");
+		return;
+	}
+
+	for (int i = 0; i < dlen; ++i) {
+		buf[i] = 0;
+	}
+	req.addr = 0;
+	req.data = buf;
+	req.data_len = dlen;
+	req.is_write = 0;
+	if (virtio_pci_blk_rw(&req) != 0) {
+		printf("pci blk post-reinit read failed\n");
+		return;
+	}
+	for (int j = 0; j < dlen; ++j) {
+		if (buf[j] != (u8)(j + 0xA5)) {
+			printf("pci blk post-reinit data mismatch\n");
+			return;
+		}
+	}
+
 	printf("passed!\n");
 }
 

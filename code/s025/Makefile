@@ -26,6 +26,11 @@ BIN_NAME	= $(BUILD_DIR)/demo
 
 all: DIR $(BIN_NAME).elf
 
+# make DEBUG=1 adds the driver's verbose per-request logging.
+# Note: object files are not rebuilt when DEBUG changes, run "make clean"
+# before toggling it.
+DEBUG ?= 0
+
 CFLAGS = ${ABI} -Wall -O2
 CFLAGS += -Werror -Wfatal-errors
 CFLAGS += -funroll-all-loops -fno-common
@@ -37,6 +42,10 @@ CFLAGS += --static -nostdlib -nodefaultlibs
 CFLAGS += -fno-builtin-printf -DPRINTF_INCLUDE_CONFIG_H=1 -DD_CLOCK_RATE=10000000
 CFLAGS += -Iinclude -Isource/cpu -Isource/driver -Isource/library -Isource/platform
 CFLAGS += -Isource/driver/virtio -Isource/driver/pcie
+
+ifneq ($(DEBUG),0)
+CFLAGS += -DVIRTIO_DEBUG=1 -DPCI_DEBUG=1
+endif
 
 LDFLAGS = -nostartfiles -ffunction-sections -fdata-sections -Tqemu.lds ${ABI} \
 	-Wl,-Map,${BIN_NAME}.map -Wl,--gc-sections
@@ -75,8 +84,10 @@ $(BUILD_DIR)/blk.img:
 	#${DD} if=/dev/zero of=$@ bs=64M count=1
 	${DD} if=/dev/urandom of=$@ bs=64M count=1
 
+# The qemu recipes start with "exec" so Ctrl+C (and timeout) terminates
+# QEMU itself instead of leaving an orphan that still holds tap0.
 qemu: ${BIN_NAME}.elf $(BUILD_DIR)/flash.img $(BUILD_DIR)/blk.img
-	qemu-system-riscv32 -nographic -machine virt,aclint=on,aia=aplic-imsic -net none \
+	exec qemu-system-riscv32 -nographic -machine virt,aclint=on,aia=aplic-imsic -net none \
   		-chardev stdio,id=con,mux=on -serial chardev:con -smp 1 \
   		-global virtio-mmio.force-legacy=false \
   		-device virtio-rng-pci,bus=pcie.0,addr=1 \
@@ -88,16 +99,43 @@ qemu: ${BIN_NAME}.elf $(BUILD_DIR)/flash.img $(BUILD_DIR)/blk.img
   		-mon chardev=con,mode=readline -bios ${BIN_NAME}.bin \
   		-drive if=pflash,file=$(BUILD_DIR)/flash.img,format=raw,index=1
 
+# same as qemu, but with a socket netdev back end (no tap driver needed)
+qemu-socket: ${BIN_NAME}.elf $(BUILD_DIR)/flash.img $(BUILD_DIR)/blk.img
+	exec qemu-system-riscv32 -nographic -machine virt,aclint=on,aia=aplic-imsic -net none \
+  		-chardev stdio,id=con,mux=on -serial chardev:con -smp 1 \
+  		-global virtio-mmio.force-legacy=false \
+  		-device virtio-rng-pci,bus=pcie.0,addr=1 \
+  		-drive file=$(BUILD_DIR)/blk.img,if=none,format=raw,id=x0 \
+  		-device virtio-blk-pci,drive=x0,bus=pcie.0,addr=2 \
+  		-netdev socket,id=net0,listen=127.0.0.1:12345 \
+  		-object filter-dump,id=net0,netdev=net0,file=$(BUILD_DIR)/packets.pcap \
+  		-device virtio-net-pci,netdev=net0,mac=02:ca:fe:f0:0d:01,bus=pcie.0,addr=3 \
+  		-mon chardev=con,mode=readline -bios ${BIN_NAME}.bin \
+  		-drive if=pflash,file=$(BUILD_DIR)/flash.img,format=raw,index=1
+
 # virtio-mmio run case: rng / blk / net are attached to the virtio-mmio
 # transports (0x10001000, 0x10002000, 0x10003000) instead of PCI.
 qemu-mmio: ${BIN_NAME}.elf $(BUILD_DIR)/blk.img
-	qemu-system-riscv32 -nographic -machine virt,aclint=on,aia=aplic-imsic -smp 1 \
+	exec qemu-system-riscv32 -nographic -machine virt,aclint=on,aia=aplic-imsic -smp 1 \
 		-chardev stdio,id=con,mux=on -serial chardev:con \
 		-global virtio-mmio.force-legacy=false \
 		-device virtio-rng-device,bus=virtio-mmio-bus.0 \
 		-drive file=$(BUILD_DIR)/blk.img,if=none,format=raw,id=x0 \
 		-device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.1 \
 		-netdev tap,id=net0,ifname=tap0 \
+		-object filter-dump,id=net0,netdev=net0,file=$(BUILD_DIR)/packets.pcap \
+		-device virtio-net-device,netdev=net0,mac=02:ca:fe:f0:0d:01,bus=virtio-mmio-bus.2 \
+		-mon chardev=con,mode=readline -bios ${BIN_NAME}.bin
+
+# same as qemu-mmio, but with a socket netdev back end
+qemu-mmio-socket: ${BIN_NAME}.elf $(BUILD_DIR)/blk.img
+	exec qemu-system-riscv32 -nographic -machine virt,aclint=on,aia=aplic-imsic -smp 1 \
+		-chardev stdio,id=con,mux=on -serial chardev:con \
+		-global virtio-mmio.force-legacy=false \
+		-device virtio-rng-device,bus=virtio-mmio-bus.0 \
+		-drive file=$(BUILD_DIR)/blk.img,if=none,format=raw,id=x0 \
+		-device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.1 \
+		-netdev socket,id=net0,listen=127.0.0.1:12345 \
 		-object filter-dump,id=net0,netdev=net0,file=$(BUILD_DIR)/packets.pcap \
 		-device virtio-net-device,netdev=net0,mac=02:ca:fe:f0:0d:01,bus=virtio-mmio-bus.2 \
 		-mon chardev=con,mode=readline -bios ${BIN_NAME}.bin
