@@ -5,7 +5,7 @@
 #include "virtio-ring.h"
 
 #define BLK_QSIZE       (128)   // blk queue0 size
-#define SECTOR_SZIE     (512)   // blk sector size
+#define SECTOR_SIZE     (512)   // blk sector size
 
 // block device feature bits
 #define VIRTIO_BLK_F_RO              5	/* Disk is read-only */
@@ -85,8 +85,8 @@ struct blk_buf {
 };
 
 int virtio_blk_init(u32 base);
-void virtio_blk_cfg(u32 cfg_addr);
+void virtio_blk_cfg(u32 base);
 void virtio_blk_rw(struct blk_buf *b);
-void virtio_blk_intr(void);
+int virtio_blk_intr(int irq);
 
 #endif /* VIRTIO_BLK_H_ */

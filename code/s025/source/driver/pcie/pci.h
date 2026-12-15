@@ -6,11 +6,26 @@
 
 #define PCI_ADDR_BAR0    		0x10
 #define PCI_ADDR_CAP    		0x34
+#define PCI_ADDR_COMMAND        0x04
+#define PCI_ADDR_HEADER_TYPE    0x0C
+
+/* command register bits */
+#define PCI_COMMAND_MEMORY         0x0002
+#define PCI_COMMAND_MASTER         0x0004
+#define PCI_COMMAND_INTX_DISABLE   0x0400
+
+/* header type bits */
+#define PCI_HEADER_TYPE_MULTI_FUNC 0x80
+
+/* BAR bits */
+#define PCI_BAR_IS_IO              0x00000001
+#define PCI_BAR_IS_MEM64           0x00000004  /* type bits [2:1] == 10b */
 
 #define PCI_CAP_ID_VNDR		    0x09
 #define PCI_CAP_ID_MSIX		    0x11
 
 #define PCI_BAR_MIN_SZ          (4*1024)
+#define PCI_MSIX_MAX_IRQS       32
 
 #define PCI_MSIX_ENABLE 0x8000
 struct pci_msix_cap {

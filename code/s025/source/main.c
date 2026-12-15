@@ -115,7 +115,7 @@ void virtio_pci_rng_test(void)
 	printf("virtio-pci-rng test passed!\n");
 }
 
-#define DATA_LEN	(SECTOR_SZIE*2)
+#define DATA_LEN	(SECTOR_SIZE*2)
 #define TEST_CNT  	(16) //(64*1024*1024/DATA_LEN) // 64MB
 void virtio_pci_blk_test(void)
 {

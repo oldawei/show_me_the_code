@@ -1,4 +1,5 @@
 #include "riscv.h"
+#include "riscv32.h"
 #include "aplic.h"
 #include "virtio.h"
 #include "virtio-ring.h"
@@ -102,7 +103,8 @@ static int virtio_blk_setup(void)
     status |= VIRTIO_STAT_DRIVER_OK;
     virtio_mmio_set_status(base, status);
 
-    virtio_blk_cfg(base + VIRTIO_MMIO_CONFIG);
+    virtio_blk_cfg(base);
+    set_ext_handler(virtio_blk_intr, APLIC_VIRTIO1_IRQ);
     aplic_enable(APLIC_VIRTIO1_IRQ);
     return 0;
 }
@@ -123,12 +125,24 @@ int virtio_blk_init(u32 base)
     return virtio_blk_setup();
 }
 
-void virtio_blk_cfg(u32 cfg_addr)
+void virtio_blk_cfg(u32 base)
 {
-    volatile struct virtio_blk_cfg *cfg = (volatile struct virtio_blk_cfg *)cfg_addr;
+    volatile struct virtio_blk_cfg *cfg =
+            (volatile struct virtio_blk_cfg *)(base + VIRTIO_MMIO_CONFIG);
+    u64 capacity;
+    u32 gen;
 
-    gs_virtio_blk.capacity = cfg->capacity;
-    printf("capacity: %lld\n", cfg->capacity);
+    // The device may update its config space at any time; re-read until the
+    // generation counter is stable so the cached value is self-consistent.
+    do {
+        gen = virtio_mmio_read_reg(base, VIRTIO_MMIO_CONFIG_GENERATION);
+        dsb();
+        capacity = cfg->capacity;
+        dsb();
+    } while (gen != virtio_mmio_read_reg(base, VIRTIO_MMIO_CONFIG_GENERATION));
+
+    gs_virtio_blk.capacity = capacity;
+    printf("capacity: %lld\n", capacity);
     printf("size_max: %d\n", cfg->size_max);
     printf("seg_max: %d\n", cfg->seg_max);
     printf("geometry.cylinders: %d\n", cfg->geometry.cylinders);
@@ -142,12 +156,12 @@ void virtio_blk_rw(struct blk_buf *b)
     int idx[3];
     int qnum = 0;
     struct virtio_blk *blk = &gs_virtio_blk;
-    u64 sector = (u64)b->addr / SECTOR_SZIE;
-    u64 sector_end = ((u64)b->addr + b->data_len) / SECTOR_SZIE;
+    u64 sector = (u64)b->addr / SECTOR_SIZE;
+    u64 sector_end = ((u64)b->addr + b->data_len) / SECTOR_SIZE;
 
     // reject unaligned / empty requests and out-of-range accesses
-    if ((b->addr % SECTOR_SZIE) || (b->data_len == 0) ||
-        (b->data_len % SECTOR_SZIE) || (sector_end > blk->capacity)) {
+    if ((b->addr % SECTOR_SIZE) || (b->data_len == 0) ||
+        (b->data_len % SECTOR_SIZE) || (sector_end > blk->capacity)) {
         printf("virtio_blk_rw: invalid addr/len!\n");
         return;
     }
@@ -202,9 +216,11 @@ void virtio_blk_rw(struct blk_buf *b)
     //printf("virtio_blk_rw done, b->flag: %d\n", b->flag);
 }
 
-void virtio_blk_intr(void)
+int virtio_blk_intr(int irq)
 {
     struct virtio_blk *blk = &gs_virtio_blk;
+
+    (void)irq;
 
     //printf("virtio_blk_intr, used_idx %d, used->idx %d\n", blk->used_idx, blk->vr.used->idx);
     virtio_mmio_set_ack(blk->base);
@@ -235,4 +251,6 @@ void virtio_blk_intr(void)
         dsb();
         //printf("virtio_blk_intr b->flag: %d\n", b->flag);
     }
+
+    return 0;
 }

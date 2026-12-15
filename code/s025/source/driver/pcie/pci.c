@@ -1,13 +1,24 @@
+#include "riscv.h"
 #include "riscv-virt.h"
 #include "aplic.h"
 #include "imsic.h"
 #include "pci.h"
 #include "printf/printf.h"
 
+/*
+ * PCIe ECAM layout (PCI Express base spec 7.2.2), 1 MiB per bus:
+ *   bits 27:20 bus, 19:15 device, 14:12 function, 11:0 register.
+ * This is not the legacy CF8/CFC "bus<<16 | dev<<11 | func<<8" layout.
+ */
+#define PCI_ECAM_OFFSET(bus, dev, func) \
+    (((u32)(bus) << 20) | ((u32)(dev) << 15) | ((u32)(func) << 12))
+
 #define PCI_ADDR(addr)  (PCIE0_ECAM + (u32)(addr))
 #define PCI_REG8(reg)  (*(volatile u8 *)PCI_ADDR(reg))
 #define PCI_REG16(reg)  (*(volatile u16 *)PCI_ADDR(reg))
 #define PCI_REG32(reg)  (*(volatile u32 *)PCI_ADDR(reg))
+
+#define PCI_BAR_REG(i)      (PCI_ADDR_BAR0 + 4 * (i))
 
 u8 pci_config_read8(u32 offset)
 {
@@ -50,103 +61,181 @@ void pci_config_read(void *buf, u32 len, u32 offset)
     }
 }
 
+/*
+ * Size a BAR by writing all ones and reading back the address mask.
+ * The original value is restored before returning. For a 64-bit memory BAR
+ * both the low and the high register have to take part in the sizing.
+ */
+static u64 pci_bar_probe_size(u32 bar_reg, int is_64)
+{
+    u32 orig_lo = pci_config_read32(bar_reg);
+    u32 orig_hi = is_64 ? pci_config_read32(bar_reg + 4) : 0;
+
+    pci_config_write32(bar_reg, 0xFFFFFFFF);
+    if (is_64) {
+        pci_config_write32(bar_reg + 4, 0xFFFFFFFF);
+    }
+    __sync_synchronize();
+
+    u64 mask = pci_config_read32(bar_reg);
+    if (is_64) {
+        mask |= (u64)pci_config_read32(bar_reg + 4) << 32;
+    }
+    mask &= ~(u64)0xF;  // low 4 bits are flags
+
+    pci_config_write32(bar_reg, orig_lo);
+    if (is_64) {
+        pci_config_write32(bar_reg + 4, orig_hi);
+    }
+    __sync_synchronize();
+
+    if (mask == 0) {
+        return 0;       // unimplemented BAR
+    }
+
+    return (~mask) + 1;
+}
+
+/*
+ * Assign memory BARs of one function from the PCIe MMIO window.
+ * I/O BARs and unimplemented BARs are left alone; the driver only ever
+ * talks to MMIO BARs.
+ */
+static void pci_setup_bars(u32 pci_base)
+{
+    u16 cmd = pci_config_read16(pci_base + PCI_ADDR_COMMAND);
+    cmd |= PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER;
+    pci_config_write16(pci_base + PCI_ADDR_COMMAND, cmd);
+
+    for (int i = 0; i < 6; ++i) {
+        u32 bar_reg = pci_base + PCI_BAR_REG(i);
+        u32 bar = pci_config_read32(bar_reg);
+
+        if (bar & PCI_BAR_IS_IO) {
+            printf("bar%d: i/o bar 0x%08x (skipped)\n", i, bar);
+            continue;
+        }
+
+        int is_64 = ((bar & 0x6) == PCI_BAR_IS_MEM64);
+        u64 sz = pci_bar_probe_size(bar_reg, is_64);
+        if (sz == 0) {
+            printf("bar%d: not implemented\n", i);
+            continue;
+        }
+        if (sz < PCI_BAR_MIN_SZ) {
+            printf("bar%d: size 0x%x below minimum, skipped\n", i, (u32)sz);
+            pci_config_write32(bar_reg, 0);
+            continue;
+        }
+
+        u32 addr = pci_alloc_mmio((u32)sz);
+        if (addr == 0) {
+            printf("bar%d: mmio window exhausted (size 0x%x)\n", i, (u32)sz);
+            break;
+        }
+
+        pci_config_write32(bar_reg, addr);
+        if (is_64) {
+            pci_config_write32(bar_reg + 4, 0);
+        }
+        __sync_synchronize();
+
+        printf("bar%d: 0x%08x -> 0x%08x, size 0x%x%s\n", i, bar, addr, (u32)sz,
+                is_64 ? " (64-bit)" : "");
+
+        if (is_64) {
+            ++i;    // the next BAR slot is the high half
+        }
+    }
+}
+
+/*
+ * Find a PCI function by vendor/device id, map its BARs and return the
+ * ECAM offset of that function (0 when not found). The returned value is
+ * used by the caller as "pci_base" for all config space accesses.
+ */
 u32 pci_device_probe(u16 vendor_id, u16 device_id)
 {
-    u32 pci_id = (device_id << 16) | vendor_id;
-    u32 ret = 0;
+    u32 pci_id = ((u32)device_id << 16) | vendor_id;
 
-    for (int bus = 0; bus < 255; bus++) {
+    printf("vendor_id: 0x%08x\n", vendor_id);
+    printf("device_id: 0x%08x\n", device_id);
+
+    for (int bus = 0; bus < 256; bus++) {
         for (int dev = 0; dev < 32; dev++) {
-            int func = 0;
-            int offset = 0;
-            u32 off = (bus << 16) | (dev << 11) | (func << 8) | (offset);
-            volatile u32 *base = (volatile u32 *)PCI_ADDR(off);
-            u32 id = base[0];
+            u32 fn0 = PCI_ECAM_OFFSET(bus, dev, 0);
 
-            if (id != pci_id) continue;
+            // a missing function 0 returns 0xffff on the vendor id
+            if (pci_config_read16(fn0) == 0xFFFF) {
+                continue;
+            }
 
-            ret = off;
-            //printf("cap: 0x%02x\n", pci_config_read8(off + PCI_ADDR_CAP));
+            u8 hdr = pci_config_read8(fn0 + PCI_ADDR_HEADER_TYPE);
+            int nfunc = (hdr & PCI_HEADER_TYPE_MULTI_FUNC) ? 8 : 1;
 
-            // command and status register.
-            // bit 0 : I/O access enable
-            // bit 1 : memory access enable
-            // bit 2 : enable mastering
-            base[1] = 7;
-            __sync_synchronize();
-
-            for(int i = 0; i < 6; i++) {
-                u32 old = base[4+i];
-                printf("bar%d old: 0x%08x\n", i, old);
-
-                // writing all 1's to the BAR causes it to be
-                // replaced with its size.
-                base[4+i] = 0xffffffff;
-                __sync_synchronize();
-
-                u32 sz = base[4+i];
-                sz = ~(sz & 0xFFFFFFF0) + 1;
-                printf("bar%d size: 0x%08x -> 0x%08x\n", i, base[4+i], sz);
-                if (sz < 0x1000) {
-                    base[4+i] = 0x00;
-                } else {
-                    base[4+i] = pci_alloc_mmio(sz);
+            for (int func = 0; func < nfunc; ++func) {
+                u32 fbase = PCI_ECAM_OFFSET(bus, dev, func);
+                if (pci_config_read32(fbase) != pci_id) {
+                    continue;
                 }
-    #if 0
-                if (i == 1) {
-                    u32 addr = (map_addr + (sz -1)) & (~(sz -1));
-                    base[4+i] = addr + 0x8000;
-                } else if (i == 4) {
-                    u32 addr = (map_addr + (sz -1)) & (~(sz -1));
-                    base[4+i] = addr;
-                    map_addr = addr + sz;
-                } else {
-                    base[4+i] = 0x00;
-                }
-    #endif
-                printf("bar%d mem_addr: 0x%08x\n", i, base[4+i]);
+
+                printf("found at bus %d dev %d func %d (ecam 0x%08x)\n",
+                        bus, dev, func, fbase);
+                pci_setup_bars(fbase);
+                printf("bar_addr : 0x%08x\n", fbase);
+                return fbase;
             }
         }
     }
-    printf("vendor_id: 0x%08x\n", vendor_id);
-    printf("device_id: 0x%08x\n", device_id);
-    printf("bar_addr : 0x%08x\n", ret);
-    return ret;
+
+    return 0;
 }
 
 void pci_set_msix(struct pci_msix *msix, u32 pci_base, u32 pos, trap_handler_fn *msix_isr, int isr_cnt)
 {
     struct pci_msix_cap cap;
-    // enable msi-x
-    struct pci_msix_cap *msix_cap = (struct pci_msix_cap *)&cap;
     pci_config_read(&cap, sizeof(cap), pos);
 
-    pci_config_write16(pos + 2, msix_cap->ctrl | PCI_MSIX_ENABLE);
-    // read cap again
+    if (cap.cap_vndr != PCI_CAP_ID_MSIX) {
+        printf("pci: cap 0x%02x is not msi-x\n", pos);
+        return;
+    }
+
+    int msix_bar = (cap.table & MSIX_BAR_MASK);
+    int irq_num = (cap.ctrl & MSIX_SIZE_MASK) + 1;
+    u32 tbl_off = (cap.table & ~MSIX_BAR_MASK);
+    u32 pba_off = (cap.pba & ~MSIX_BAR_MASK);
+
+    if (msix_bar >= 6) {
+        printf("pci: msi-x capability points at invalid bar %d\n", msix_bar);
+        return;
+    }
+
+    u32 bar_val = pci_config_read32(pci_base + PCI_BAR_REG(msix_bar));
+    if (bar_val & PCI_BAR_IS_IO) {
+        printf("pci: msi-x table is in an i/o bar, unsupported\n");
+        return;
+    }
+    u32 msix_addr = bar_val & 0xFFFFFFF0;
+    u32 tbl_addr = msix_addr + tbl_off;
+    u32 pba_addr = msix_addr + pba_off;
+
+    // MSI-X is edge triggered: keep the legacy INTx line out of the way
+    u16 cmd = pci_config_read16(pci_base + PCI_ADDR_COMMAND);
+    cmd |= PCI_COMMAND_INTX_DISABLE;
+    pci_config_write16(pci_base + PCI_ADDR_COMMAND, cmd);
+
+    // enable msi-x with the function mask set while the table is programmed
+    pci_config_write16(pos + 2, (u16)(cap.ctrl | MSIX_ENABLE_BIT | MSIX_MASK_BIT));
     pci_config_read(&cap, sizeof(cap), pos);
 
-    /* Transitional devices would also have this capability,
-        * that's why we also check if msix is enabled.
-        * 1st byte is cap ID; 2nd byte is the position of next
-        * cap; next two bytes are the flags.
-        */
-    printf("ctrl: 0x%04x\n", msix_cap->ctrl);
-    printf("table: 0x%08x\n", msix_cap->table);
-    printf("pba: 0x%08x\n", msix_cap->pba);
-
-    int irq_num = (msix_cap->ctrl & MSIX_SIZE_MASK) + 1;
-    int msix_bar = (msix_cap->table & MSIX_BAR_MASK);
-    int tbl_off = (msix_cap->table & ~MSIX_BAR_MASK);
-    int pba_off = (msix_cap->pba & ~MSIX_BAR_MASK);
+    printf("ctrl: 0x%04x\n", cap.ctrl);
+    printf("table: 0x%08x\n", cap.table);
+    printf("pba: 0x%08x\n", cap.pba);
     printf("irq_num: %d\n", irq_num);
     printf("msix_bar: %d\n", msix_bar);
     printf("tbl_off: 0x%08x\n", tbl_off);
     printf("pba_off: 0x%08x\n", pba_off);
-
-    u32 reg = pci_base + PCI_ADDR_BAR0 + 4 * msix_bar;
-    u32 msix_addr = pci_config_read32(reg) & 0xFFFFFFF0;
-    u32 tbl_addr = msix_addr + tbl_off;
-    u32 pba_addr = msix_addr + pba_off;
     printf("msix_addr: 0x%08x\n", msix_addr);
     printf("tbl_addr: 0x%08x\n", tbl_addr);
     printf("pba_addr: 0x%08x\n", pba_addr);
@@ -156,41 +245,71 @@ void pci_set_msix(struct pci_msix *msix, u32 pci_base, u32 pos, trap_handler_fn 
     msix->tbl_addr = tbl_addr;
     msix->pba_addr = pba_addr;
 
-    struct pci_msix_tbl *tbl = (struct pci_msix_tbl *)msix->tbl_addr;
+    // MMIO: must go through a volatile pointer, the device can change it
+    volatile struct pci_msix_tbl *tbl = (volatile struct pci_msix_tbl *)tbl_addr;
     u32 imsic_addr = imsic_get_addr(APLIC_MACHINE, 0);
-    //u32 imsic_irq = APLIC_MSIX0_IRQ;
 
-    for (int i = 0; i < msix->irq_num; ++i) {
-        u32 irq = pci_alloc_irq_number();
-        tbl->addr_l = imsic_addr;
-        tbl->addr_h = 0;
-        tbl->msg_data = irq;
-        tbl->ctrl = 0;
-        ++tbl;
-
-        if (i < isr_cnt && msix_isr[i]) {
-            set_msix_handler(msix_isr[i], irq);
-            aplic_enable(irq);
+    for (int i = 0; i < irq_num; ++i) {
+        if (i >= isr_cnt || msix_isr[i] == NULL) {
+            tbl[i].ctrl = 1;    // vector mask bit: no handler, keep masked
+            continue;
         }
+
+        u32 irq = pci_alloc_irq_number();
+        if (irq == 0) {
+            printf("pci: out of msi-x irq slots, vector %d left masked\n", i);
+            tbl[i].ctrl = 1;
+            continue;
+        }
+
+        tbl[i].addr_l = imsic_addr;
+        tbl[i].addr_h = 0;
+        tbl[i].msg_data = irq;
+        tbl[i].ctrl = 0;
+        dsb();
+
+        set_msix_handler(msix_isr[i], irq);
+        aplic_enable(irq);
     }
+
+    // unmask the function once all vectors point at valid IMSIC addresses
+    pci_config_write16(pos + 2, (u16)((cap.ctrl & ~MSIX_MASK_BIT) | MSIX_ENABLE_BIT));
+    dsb();
 }
 
 u32 pci_alloc_irq_number(void)
 {
     static u32 n_off = 0;
 
+    if (n_off >= PCI_MSIX_MAX_IRQS) {
+        return 0;
+    }
+
     u32 irq = APLIC_MSIX0_IRQ + n_off;
     n_off += 1;
     return irq;
 }
 
-#define PAGE_ALIGN(sz)	((((u32)sz) + 0x3fff) & ~0x3fff)
+/*
+ * Allocate a naturally aligned slot in the PCIe MMIO window. A memory BAR
+ * must be aligned to its own size; the device (and QEMU) masks the low
+ * address bits accordingly, so a merely page-aligned BAR would read back
+ * with part of its address cleared.
+ */
 u32 pci_alloc_mmio(u32 sz)
 {
     static u32 s_off = 0;
 
-    u32 addr = PCIE0_MMIO + s_off;
-    s_off += PAGE_ALIGN(sz);
-    //printf("addr: 0x%x, 0x%x\n", addr, s_off);
-    return addr;
+    if (sz == 0 || (sz & (sz - 1)) != 0) {
+        return 0;   // zero or non power-of-two size
+    }
+
+    u32 start = (s_off + sz - 1) & ~(sz - 1);
+    if (start + sz > PCIE0_MMIO_SIZE) {
+        printf("pci: mmio window full (used 0x%x, need 0x%x)\n", s_off, sz);
+        return 0;
+    }
+
+    s_off = start + sz;
+    return PCIE0_MMIO + start;
 }

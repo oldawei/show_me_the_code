@@ -19,6 +19,7 @@
 #define IMSIC0_S_ADDR       0x28000000UL
 #define PCIE0_ECAM          0x30000000UL
 #define PCIE0_MMIO          0x40000000UL
+#define PCIE0_MMIO_SIZE     0x40000000UL
 
 void plt_virt_init(void);
 void println( const char *s );

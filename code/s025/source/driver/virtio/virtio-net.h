@@ -107,10 +107,10 @@ struct virtio_net {
 };
 
 int virtio_net_init(u32 base);
-void virtio_net_cfg(u32 cfg_addr);
+void virtio_net_cfg(u32 base);
 int virtio_net_tx(u8 *buf, int buf_len);
 int virtio_net_rx(u8 *buf);
-int virtio_net_intr(void);
+int virtio_net_intr(int irq);
 int virtio_net_close(void);
 
 #endif /* VIRTIO_NET_H_ */

@@ -5,9 +5,6 @@
 #include "aplic.h"
 #include "imsic.h"
 #include "aclint_mtimer.h"
-#include "virtio-blk.h"
-#include "virtio-net.h"
-#include "virtio-pci-net.h"
 
 u32 g_sys_tick = 0;
 
@@ -65,35 +62,52 @@ u32 handle_trap(u32 mcause, u32 mepc)
 	return is_interrupt ? mepc : (mepc + 4);
 }
 
-static trap_handler_fn gs_msix_isr[32] = { 0 };
+/*
+ * External interrupt dispatch table, indexed by the interrupt id handed out
+ * by the IMSIC (direct APLIC ids and MSI-X ids share the same namespace).
+ * Drivers register their own handler instead of extending a hard-coded
+ * if/else chain in the trap core.
+ */
+#define EXT_IRQ_NUM     256
+static trap_handler_fn gs_ext_isr[EXT_IRQ_NUM] = { 0 };
+
+int set_ext_handler(trap_handler_fn handler, int irq)
+{
+	if (irq <= 0 || irq >= EXT_IRQ_NUM) {
+		return -1;
+	}
+	gs_ext_isr[irq] = handler;
+	return 0;
+}
+
 void set_msix_handler(trap_handler_fn handler, int irq)
 {
-	irq -= APLIC_MSIX0_IRQ;
-	if (irq >= 0 && irq < 32) {
-		gs_msix_isr[irq] = handler;
-	}
+	(void)set_ext_handler(handler, irq);
 }
 
 void handle_external_trap(int mode)
 {
 	int irq = imsic_get_irq(mode);
 	//printf("mode %d, irq: %d\n", mode, irq);
+	if (irq <= 0) {
+		return;
+	}
+	if (irq >= EXT_IRQ_NUM) {
+		printf("unknow external isr: %d\n", irq);
+		return;
+	}
+
+	trap_handler_fn handler = gs_ext_isr[irq];
+	if (handler) {
+		handler(irq);
+		return;
+	}
+
+	// interrupts that are not owned by a driver yet
 	if (irq == APLIC_UART0_IRQ) {
 		UartIsr();
-	} else if (irq == APLIC_VIRTIO1_IRQ) {
-		virtio_blk_intr();
-	} else if (irq == APLIC_VIRTIO2_IRQ) {
-		virtio_net_intr();
-	} else if (irq == APLIC_PCIE0_IRQ) {
-		virtio_pci_net_intr(irq);
 	} else if (irq == APLIC_IPI0_IRQ) {
-		 printf("ipi: %d\n", irq);
-	} else if (irq >= APLIC_MSIX0_IRQ) {
-		int idx = irq - APLIC_MSIX0_IRQ;
-		if (idx >= 0 && idx < (int)(sizeof(gs_msix_isr) / sizeof(gs_msix_isr[0]))) {
-			trap_handler_fn handler = gs_msix_isr[idx];
-			if (handler) handler(irq);
-		}
+		printf("ipi: %d\n", irq);
 	} else {
 		printf("unknow external isr: %d\n", irq);
 	}

@@ -1,4 +1,5 @@
 #include "riscv.h"
+#include "riscv32.h"
 #include "aplic.h"
 #include "virtio.h"
 #include "virtio-ring.h"
@@ -123,7 +124,8 @@ static int virtio_net_setup(void)
     // notify only after DRIVER_OK
     virtio_mmio_set_notify(base, qnum); // rx queue
 
-    virtio_net_cfg(base + VIRTIO_MMIO_CONFIG);
+    virtio_net_cfg(base);
+    set_ext_handler(virtio_net_intr, APLIC_VIRTIO2_IRQ);
     aplic_enable(APLIC_VIRTIO2_IRQ);
     return 0;
 }
@@ -148,20 +150,36 @@ int virtio_net_init(u32 base)
     return virtio_net_setup();
 }
 
-void virtio_net_cfg(u32 cfg_addr)
+void virtio_net_cfg(u32 base)
 {
-    volatile struct virtio_net_config *cfg = (volatile struct virtio_net_config *)cfg_addr;
+    volatile struct virtio_net_config *cfg =
+            (volatile struct virtio_net_config *)(base + VIRTIO_MMIO_CONFIG);
+    struct virtio_net_config sc;
+    u32 gen;
 
-    printf("mac: %02x:%02x:%02x:%02x:%02x:%02x\n", cfg->mac[0], cfg->mac[1], cfg->mac[2],
-            cfg->mac[3], cfg->mac[4], cfg->mac[5]);
-    printf("status: %d\n", cfg->status);
-    printf("max_virtqueue_pairs: %d\n", cfg->max_virtqueue_pairs);
-    printf("mtu: %d\n", cfg->mtu);
-    printf("speed: %d\n", cfg->speed);
-    printf("duplex: %d\n", cfg->duplex);
-    printf("rss_max_key_size: %d\n", cfg->rss_max_key_size);
-    printf("rss_max_indirection_table_length: %d\n", cfg->rss_max_indirection_table_length);
-    printf("supported_hash_types: %d\n", cfg->supported_hash_types);
+    // The device may update its config space at any time; copy it only when
+    // the generation counter stayed stable across the read.
+    do {
+        gen = virtio_mmio_read_reg(base, VIRTIO_MMIO_CONFIG_GENERATION);
+        dsb();
+        volatile u8 *src = (volatile u8 *)cfg;
+        u8 *dst = (u8 *)&sc;
+        for (u32 i = 0; i < sizeof(sc); ++i) {
+            dst[i] = src[i];
+        }
+        dsb();
+    } while (gen != virtio_mmio_read_reg(base, VIRTIO_MMIO_CONFIG_GENERATION));
+
+    printf("mac: %02x:%02x:%02x:%02x:%02x:%02x\n", sc.mac[0], sc.mac[1], sc.mac[2],
+            sc.mac[3], sc.mac[4], sc.mac[5]);
+    printf("status: %d\n", sc.status);
+    printf("max_virtqueue_pairs: %d\n", sc.max_virtqueue_pairs);
+    printf("mtu: %d\n", sc.mtu);
+    printf("speed: %d\n", sc.speed);
+    printf("duplex: %d\n", sc.duplex);
+    printf("rss_max_key_size: %d\n", sc.rss_max_key_size);
+    printf("rss_max_indirection_table_length: %d\n", sc.rss_max_indirection_table_length);
+    printf("supported_hash_types: %d\n", sc.supported_hash_types);
 }
 
 int virtio_net_tx(u8 *buf, int buf_len)
@@ -263,11 +281,14 @@ int virtio_net_rx(u8 *buf)
     return rlen;
 }
 
-int virtio_net_intr(void)
+int virtio_net_intr(int irq)
 {
-    u8 buf[VIRTIO_NET_PKT_LEN] = { 0 };
+    // keep the packet buffer off the trap stack: 1514 bytes per nested
+    // interrupt is a lot for the small boot stack
+    static u8 buf[VIRTIO_NET_PKT_LEN];
     struct virtio_net *net = &gs_virtio_net;
 
+    (void)irq;
     virtio_mmio_set_ack(net->base);
     while (net->rx_used_idx != net->rx_vr.used->idx) {
         virtio_net_rx(buf);

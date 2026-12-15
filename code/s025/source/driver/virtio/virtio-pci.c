@@ -2,6 +2,7 @@
 #include "printf/printf.h"
 #include "pci.h"
 #include "virtio-pci.h"
+#include "virtio.h"
 
 /*
 pci bar layout:
@@ -12,56 +13,7 @@ type 	region 		offset 	length	bar
 0x02	NOTIFY_CFG	0x3000	0x1000	4
 */
 
-// virtio-net Feature Bits
-#define VIRTIO_NET_F_CSUM 					(0)
-#define VIRTIO_NET_F_GUEST_CSUM 			(1)
-#define VIRTIO_NET_F_CTRL_GUEST_OFFLOADS 	(2)
-#define VIRTIO_NET_F_MTU					(3)
-#define VIRTIO_NET_F_MAC 					(5)
-#define VIRTIO_NET_F_GUEST_TSO4 			(7)
-#define VIRTIO_NET_F_GUEST_TSO6 			(8)
-#define VIRTIO_NET_F_GUEST_ECN  			(9)
-#define VIRTIO_NET_F_GUEST_UFO  			(10)
-#define VIRTIO_NET_F_HOST_TSO4  			(11)
-#define VIRTIO_NET_F_HOST_TSO6  			(12)
-#define VIRTIO_NET_F_HOST_ECN   			(13)
-#define VIRTIO_NET_F_HOST_UFO   			(14)
-#define VIRTIO_NET_F_MRG_RXBUF  			(15)
-#define VIRTIO_NET_F_STATUS    				(16)
-#define VIRTIO_NET_F_CTRL_VQ   				(17)
-#define VIRTIO_NET_F_CTRL_RX   				(18)
-#define VIRTIO_NET_F_CTRL_VLAN 				(19)
-#define VIRTIO_NET_F_GUEST_ANNOUNCE			(21)
-#define VIRTIO_NET_F_MQ						(22)
-#define VIRTIO_NET_F_CTRL_MAC_ADDR			(23)
-#define VIRTIO_NET_F_HOST_USO 				(56)
-#define VIRTIO_NET_F_HASH_REPORT 			(57)
-#define VIRTIO_NET_F_GUEST_HDRLEN			(59)
-#define VIRTIO_NET_F_RSS					(60)
-#define VIRTIO_NET_F_RSC_EXT				(61)
-#define VIRTIO_NET_F_STANDBY				(62)
-#define VIRTIO_NET_F_SPEED_DUPLEX			(63)
-// Reserved Feature Bits
-#define VIRTIO_F_INDIRECT_DESC 				(28)
-#define VIRTIO_F_EVENT_IDX					(29)
-#define VIRTIO_F_VERSION_1					(32)
-#define VIRTIO_F_ACCESS_PLATFORM			(33)
-#define VIRTIO_F_RING_PACKED				(34)
-#define VIRTIO_F_IN_ORDER					(35)
-#define VIRTIO_F_ORDER_PLATFORM				(36)
-#define VIRTIO_F_SR_IOV						(37)
-#define VIRTIO_F_NOTIFICATION_DATA			(38)
-#define VIRTIO_F_NOTIF_CONFIG_DATA			(39)
-#define VIRTIO_F_RING_RESET					(40)
-
-/* Status byte for guest to report progress. */
-#define VIRTIO_CONFIG_STATUS_RESET          0x00
-#define VIRTIO_CONFIG_STATUS_ACK            0x01
-#define VIRTIO_CONFIG_STATUS_DRIVER         0x02
-#define VIRTIO_CONFIG_STATUS_DRIVER_OK      0x04
-#define VIRTIO_CONFIG_STATUS_FEATURES_OK    0x08
-#define VIRTIO_CONFIG_STATUS_FAILED         0x80
-
+/* Device feature bits and status values live in virtio.h. */
 #define PCI_REG8(reg)   (*(volatile u8 *)(reg))
 #define PCI_REG16(reg)  (*(volatile u16 *)(reg))
 #define PCI_REG32(reg)  (*(volatile u32 *)(reg))
@@ -70,6 +22,10 @@ type 	region 		offset 	length	bar
 
 static void *get_cfg_addr(u32 pci_base, struct virtio_pci_cap *cap)
 {
+    if (cap->bar >= 6) {
+        printf("virtio-pci: invalid bar %u in capability\n", cap->bar);
+        return NULL;
+    }
     u32 reg = pci_base + PCI_ADDR_BAR0 + 4 * cap->bar;
     return (void *)((pci_config_read32(reg) & 0xFFFFFFF0) + cap->offset);
 }
@@ -88,6 +44,17 @@ int virtio_pci_read_caps(virtio_pci_hw_t *hw, u32 pci_base, trap_handler_fn *msi
         pos += pci_base;
         printf("cap: 0x%08x\n", pos);
         pci_config_read(&cap, sizeof(cap), pos);
+
+        // never trust the capability chain: a short VNDR capability would
+        // make the following reads walk off the end of the function's
+        // config space. MSI/MSI-X capabilities have no length byte (their
+        // third byte is part of the message control register), so only
+        // check vendor capabilities here.
+        if (cap.cap_vndr == PCI_CAP_ID_VNDR && cap.cap_len < sizeof(cap)) {
+            printf("[%2x] short vendor cap (len %u < %u), stop\n",
+                    pos, cap.cap_len, (u32)sizeof(cap));
+            break;
+        }
 
         if (cap.cap_vndr == PCI_CAP_ID_MSIX) {
             // enable msi-x
@@ -118,6 +85,17 @@ int virtio_pci_read_caps(virtio_pci_hw_t *hw, u32 pci_base, trap_handler_fn *msi
         printf("[%2x] cfg type: %u, bar: %u, offset: %04x, len: %u\n",
 			    pos, cap.cfg_type, cap.bar, cap.offset, cap.length);
 
+        if (cap.bar >= 6) {
+            printf("[%2x] invalid bar %u, skipped\n", pos, cap.bar);
+            goto next;
+        }
+
+        if (cap.cfg_type == VIRTIO_PCI_CAP_NOTIFY_CFG &&
+            cap.cap_len < sizeof(cap) + sizeof(u32)) {
+            printf("[%2x] notify cap too short, skipped\n", pos);
+            goto next;
+        }
+
         switch (cap.cfg_type) {
 		case VIRTIO_PCI_CAP_COMMON_CFG:
 			hw->common_cfg = get_cfg_addr(pci_base, &cap);
@@ -144,6 +122,13 @@ next:
 		return -1;
 	}
 
+    // this driver only delivers interrupts through MSI-X (APLIC/IMSIC);
+    // silently falling back to legacy INTx would never receive anything
+    if (hw->use_msix != VIRTIO_MSIX_ENABLED) {
+        printf("virtio-pci: msi-x is not available\n");
+        return -2;
+    }
+
     printf("found modern virtio pci device.\n");
     printf("use_msix: %d\n", hw->use_msix);
 	printf("common cfg mapped at: %p\n", hw->common_cfg);
@@ -159,9 +144,11 @@ u64 virtio_pci_get_device_features(virtio_pci_hw_t *hw)
     struct virtio_pci_common_cfg *cfg = hw->common_cfg;
 
     PCI_REG32(&cfg->device_feature_select) = 0;
+    dsb();
     u64 f1 = PCI_REG32(&cfg->device_feature);
 
     PCI_REG32(&cfg->device_feature_select) = 1;
+    dsb();
     u64 f2 = PCI_REG32(&cfg->device_feature);
 
     return (f2 << 32) | f1;
@@ -172,12 +159,20 @@ u64 virtio_pci_get_driver_features(virtio_pci_hw_t *hw)
     struct virtio_pci_common_cfg *cfg = hw->common_cfg;
 
     PCI_REG32(&cfg->driver_feature_select) = 0;
+    dsb();
     u64 f1 = PCI_REG32(&cfg->driver_feature);
 
     PCI_REG32(&cfg->driver_feature_select) = 1;
+    dsb();
     u64 f2 = PCI_REG32(&cfg->driver_feature);
 
     return (f2 << 32) | f1;
+}
+
+u32 virtio_pci_get_config_generation(virtio_pci_hw_t *hw)
+{
+    struct virtio_pci_common_cfg *cfg = hw->common_cfg;
+    return cfg->config_generation;
 }
 
 void virtio_pci_set_driver_features(virtio_pci_hw_t *hw, u64 features)
@@ -335,7 +330,7 @@ int virtio_pci_negotiate_driver_features(virtio_pci_hw_t *hw, u64 features)
 
 	/* Negotiate features */
 	device_features = virtio_pci_get_device_features(hw);
-	if (!(device_features & VIRTIO_F_VERSION_1)) {
+	if (!(device_features & (1ULL << VIRTIO_F_VERSION_1))) {
 		printf("Device does not support virtio 1.0 %llx\n", device_features);
 		return -1;
 	}
@@ -351,12 +346,12 @@ int virtio_pci_negotiate_driver_features(virtio_pci_hw_t *hw, u64 features)
 	}
 
 	status = virtio_pci_get_status(hw);
-	status |= VIRTIO_CONFIG_STATUS_FEATURES_OK;
+	status |= VIRTIO_STAT_FEATURES_OK;
 	virtio_pci_set_status(hw, status);
 
 	/* Read back to verify the FEATURES_OK bit */
 	status = virtio_pci_get_status(hw);
-	if ((status & VIRTIO_CONFIG_STATUS_FEATURES_OK) != VIRTIO_CONFIG_STATUS_FEATURES_OK)
+	if ((status & VIRTIO_STAT_FEATURES_OK) != VIRTIO_STAT_FEATURES_OK)
 		return -3;
 
 	return 0;
@@ -411,13 +406,16 @@ int virtio_pci_setup_queue(virtio_pci_hw_t *hw, struct vring *vr)
 	avail_addr = (u32)vr->avail;
 	used_addr = (u32)vr->used;
 
-    PCI_REG32(&cfg->queue_select) = vr->qid;
+    PCI_REG16(&cfg->queue_select) = vr->qid;
+    dsb();
+    PCI_REG16(&cfg->queue_size) = vr->size;
     PCI_REG32(&cfg->queue_desc_lo) = desc_addr;
     PCI_REG32(&cfg->queue_desc_hi) = 0;
     PCI_REG32(&cfg->queue_avail_lo) = avail_addr;
     PCI_REG32(&cfg->queue_avail_hi) = 0;
     PCI_REG32(&cfg->queue_used_lo) = used_addr;
     PCI_REG32(&cfg->queue_used_hi) = 0;
+    dsb();
 
     notify_off = PCI_REG16(&cfg->queue_notify_off);
     vr->notify_addr = (void *)((u8 *)hw->notify_cfg +

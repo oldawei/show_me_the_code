@@ -149,9 +149,19 @@ int virtio_pci_blk_init(void)
 void virtio_pci_blk_cfg(void)
 {
     volatile struct virtio_blk_cfg *cfg = (volatile struct virtio_blk_cfg *)gs_virtio_blk_hw.device_cfg;
+    u64 capacity;
+    u32 gen;
 
-    gs_virtio_blk.capacity = cfg->capacity;
-    printf("capacity: %lld\n", cfg->capacity);
+    // re-read until the config generation is stable (VirtIO 1.0 4.2.3)
+    do {
+        gen = virtio_pci_get_config_generation(&gs_virtio_blk_hw);
+        dsb();
+        capacity = cfg->capacity;
+        dsb();
+    } while (gen != virtio_pci_get_config_generation(&gs_virtio_blk_hw));
+
+    gs_virtio_blk.capacity = capacity;
+    printf("capacity: %lld\n", capacity);
     printf("size_max: %d\n", cfg->size_max);
     printf("seg_max: %d\n", cfg->seg_max);
     printf("geometry.cylinders: %d\n", cfg->geometry.cylinders);
@@ -165,12 +175,12 @@ void virtio_pci_blk_rw(struct blk_buf *b)
     int idx[3];
     int qnum = 0;
     struct virtio_blk *blk = &gs_virtio_blk;
-    u64 sector = (u64)b->addr / SECTOR_SZIE;
-    u64 sector_end = ((u64)b->addr + b->data_len) / SECTOR_SZIE;
+    u64 sector = (u64)b->addr / SECTOR_SIZE;
+    u64 sector_end = ((u64)b->addr + b->data_len) / SECTOR_SIZE;
 
     // reject unaligned / empty requests and out-of-range accesses
-    if ((b->addr % SECTOR_SZIE) || (b->data_len == 0) ||
-        (b->data_len % SECTOR_SZIE) || (sector_end > blk->capacity)) {
+    if ((b->addr % SECTOR_SIZE) || (b->data_len == 0) ||
+        (b->data_len % SECTOR_SIZE) || (sector_end > blk->capacity)) {
         printf("virtio_blk_rw: invalid addr/len!\n");
         return;
     }
