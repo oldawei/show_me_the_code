@@ -1,0 +1,712 @@
+#include <string.h>
+#include "riscv.h"
+#include "riscv-virt.h"
+#include "printf/printf.h"
+#include "pci.h"
+#include "nvme.h"
+
+#define NVME_MMIO32(off)  (*(volatile u32 *)(g_nvme.bar0 + (off)))
+#define NVME_MMIO64(off)  (*(volatile u64 *)(g_nvme.bar0 + (off)))
+
+#define NVME_DEFAULT_TIMEOUT  2000000000ULL
+#define NVME_DOORBELL(qid, is_cq) \
+    (NVME_REG_DBS + ((2u * (qid) + ((is_cq) ? 1u : 0u)) * g_nvme.doorbell_stride))
+
+struct nvme_dev g_nvme;
+
+/* DMA-visible, page aligned queue and PRP storage */
+static u8  gs_asq_mem[4096] __attribute__((aligned(4096)));
+static u8  gs_acq_mem[4096] __attribute__((aligned(4096)));
+static u8  gs_iosq_mem[4096] __attribute__((aligned(4096)));
+static u8  gs_iocq_mem[4096] __attribute__((aligned(4096)));
+static u64 gs_prp_list[512] __attribute__((aligned(4096)));
+
+static struct nvme_sqe      *asq(void) { return (struct nvme_sqe *)gs_asq_mem; }
+static struct nvme_completion *acq(void) { return (struct nvme_completion *)gs_acq_mem; }
+static struct nvme_sqe      *iosq(void) { return (struct nvme_sqe *)gs_iosq_mem; }
+static struct nvme_completion *iocq(void) { return (struct nvme_completion *)gs_iocq_mem; }
+
+static u16 nvme_alloc_cid(void)
+{
+    u16 cid = g_nvme.next_cid++;
+    if (g_nvme.next_cid == 0) {
+        g_nvme.next_cid = 1;
+    }
+    if (cid == 0) {
+        cid = g_nvme.next_cid++;
+    }
+    return cid;
+}
+
+static void nvme_ring_sq(u16 qid, u16 tail)
+{
+    dsb();
+    NVME_MMIO32(NVME_DOORBELL(qid, 0)) = tail;
+    dsb();
+}
+
+static void nvme_ring_cq(u16 qid, u16 head)
+{
+    dsb();
+    NVME_MMIO32(NVME_DOORBELL(qid, 1)) = head;
+    dsb();
+}
+
+static int nvme_wait_csts(u32 want, u64 timeout)
+{
+    u64 start = rdtime();
+    while (1) {
+        u32 csts = NVME_MMIO32(NVME_REG_CSTS);
+        if ((csts & NVME_CSTS_RDY) == (want ? NVME_CSTS_RDY : 0)) {
+            return NVME_OK;
+        }
+        if (csts & NVME_CSTS_CFS) {
+            printf("nvme: controller fatal status\n");
+            return NVME_E_ERROR;
+        }
+        if (rdtime() - start > timeout) {
+            printf("nvme: timeout waiting for CSTS.RDY=%u (csts=0x%08x)\n",
+                   want, csts);
+            return NVME_E_TIMEOUT;
+        }
+    }
+}
+
+static int nvme_find_msix_cap(u32 pci_base, u32 *pos_out)
+{
+    u32 pos = pci_config_read8(pci_base + PCI_ADDR_CAP);
+    int guard = 0;
+    while (pos && guard++ < 48) {
+        u8 id = pci_config_read8(pci_base + pos);
+        if (id == PCI_CAP_ID_MSIX) {
+            /* pci_set_msix() expects an ECAM-relative address (pci_base +
+             * config offset), the same convention virtio-pci uses. */
+            *pos_out = pci_base + pos;
+            return 0;
+        }
+        pos = pci_config_read8(pci_base + pos + 1);
+    }
+    return -1;
+}
+
+static int nvme_msix_setup(void)
+{
+    u32 pos = 0;
+    if (nvme_find_msix_cap(g_nvme.pci_base, &pos) != 0) {
+        printf("nvme: no msi-x capability, using polling only\n");
+        return 0;
+    }
+
+    g_nvme.msix_pos = pos;
+    if (g_nvme.msix.cap_pos == 0) {
+        memset(&g_nvme.msix, 0, sizeof(g_nvme.msix));
+    }
+    trap_handler_fn isr[1] = { nvme_irq_handler };
+    pci_set_msix(&g_nvme.msix, g_nvme.pci_base, pos, isr, 1);
+    /* pci_set_msix() allocates irq numbers internally and enables the
+     * function; confirm the enable bit stuck. Completions are still reaped
+     * by polling, the interrupt handler only counts notifications. */
+    u16 ctrl = pci_config_read16(pos + 2);
+    g_nvme.use_msix = (ctrl & MSIX_ENABLE_BIT) ? 1 : 0;
+    return 0;
+}
+
+int nvme_irq_handler(int irq)
+{
+    (void)irq;
+    g_nvme.irq_count++;
+    return 0;
+}
+
+int nvme_probe(void)
+{
+    if (g_nvme.present) {
+        return NVME_OK;
+    }
+    memset(&g_nvme, 0, sizeof(g_nvme));
+    g_nvme.doorbell_stride = 4;
+    g_nvme.timeout = NVME_DEFAULT_TIMEOUT;
+
+    u32 pci_base = pci_device_probe(NVME_PCI_VENDOR_ID, NVME_PCI_DEVICE_ID);
+    if (!pci_base) {
+        printf("nvme: device %04x:%04x not found\n",
+               NVME_PCI_VENDOR_ID, NVME_PCI_DEVICE_ID);
+        return NVME_E_NO_DEV;
+    }
+
+    g_nvme.pci_base = pci_base;
+    u32 bar0 = pci_config_read32(pci_base + PCI_ADDR_BAR0);
+    if (bar0 & PCI_BAR_IS_IO) {
+        printf("nvme: BAR0 is an I/O BAR, unsupported\n");
+        return NVME_E_ERROR;
+    }
+    g_nvme.bar0 = bar0 & 0xFFFFFFF0u;
+    if ((bar0 & 0x6) == PCI_BAR_IS_MEM64) {
+        /* upper 32 bits are zero in our 32-bit MMIO window */
+        (void)pci_config_read32(pci_base + PCI_ADDR_BAR0 + 4);
+    }
+    printf("nvme: pci %04x:%04x at ecam 0x%08x bar0 0x%08x\n",
+           NVME_PCI_VENDOR_ID, NVME_PCI_DEVICE_ID,
+           pci_base, g_nvme.bar0);
+
+    nvme_msix_setup();
+    g_nvme.present = 1;
+    return NVME_OK;
+}
+
+static void nvme_fill_prp(u64 addr, u32 len, struct nvme_sqe *sqe)
+{
+    sqe->prp1 = 0;
+    sqe->prp2 = 0;
+
+    u32 pages = (len == 0 || addr == 0) ? 0 : (len + 4095u) / 4096u;
+    if (pages == 0) {
+        g_nvme.prp_last_prp1 = 0;
+        g_nvme.prp_last_prp2 = 0;
+        g_nvme.prp_last_len = len;
+        g_nvme.prp_last_pages = 0;
+        for (int i = 0; i < 8; ++i) {
+            g_nvme.prp_last_list[i] = 0;
+        }
+        return;
+    }
+
+    sqe->prp1 = addr;
+    if (pages == 2) {
+        /* two pages: PRP2 points straight at the second page */
+        sqe->prp2 = addr + 4096u;
+    } else if (pages > 2) {
+        /* more than two pages: PRP2 points at a PRP list page holding the
+         * addresses of the remaining pages (list[0] is page 2) */
+        for (u32 i = 1; i < pages && i <= 512; ++i) {
+            gs_prp_list[i - 1] = addr + ((u64)i * 4096u);
+        }
+        dsb();
+        sqe->prp2 = (u64)(u32)gs_prp_list;
+    }
+
+    /* record what was programmed so the self-test can inspect PRP usage */
+    g_nvme.prp_last_prp1 = sqe->prp1;
+    g_nvme.prp_last_prp2 = sqe->prp2;
+    g_nvme.prp_last_len = len;
+    g_nvme.prp_last_pages = pages;
+    for (u32 i = 0; i < 8; ++i) {
+        g_nvme.prp_last_list[i] =
+            (pages > 2 && i + 1u < pages) ? gs_prp_list[i] : 0;
+    }
+}
+
+static int nvme_wait_cqe(volatile struct nvme_completion *cq, u16 *head,
+                         u8 *phase, u16 depth, u16 expected_cid,
+                         struct nvme_completion *out, u16 cq_id)
+{
+    u64 start = rdtime();
+    while (1) {
+        volatile struct nvme_completion *slot = &cq[*head];
+        u16 st = slot->status;
+        dsb();
+        if ((st & 1u) == (u16)(*phase & 1u)) {
+            out->result = slot->result;
+            out->sq_head = slot->sq_head;
+            out->sq_id = slot->sq_id;
+            out->cid = slot->cid;
+            out->status = st;
+            dsb();
+
+            *head = (*head + 1) % depth;
+            if (*head == 0) {
+                *phase ^= 1u;
+            }
+            nvme_ring_cq(cq_id, *head);
+
+            if (expected_cid != 0 && out->cid != expected_cid) {
+                /* QEMU never reorders admin/io on a single queue, but keep
+                 * the check for hardware that could return another cid */
+                printf("nvme: unexpected cid %u (want %u)\n",
+                       out->cid, expected_cid);
+            }
+            if ((out->status >> 1) != 0) {
+                g_nvme.last_status = out->status;
+                return NVME_E_STATUS;
+            }
+            return NVME_OK;
+        }
+        if (rdtime() - start > g_nvme.timeout) {
+            printf("nvme: completion timeout (cq head %u phase %u)\n",
+                   *head, *phase);
+            return NVME_E_TIMEOUT;
+        }
+    }
+}
+
+static int nvme_admin_submit(struct nvme_sqe *cmd, u32 *result)
+{
+    if (!g_nvme.present) {
+        return NVME_E_NO_DEV;
+    }
+    u16 cid = nvme_alloc_cid();
+    cmd->cid = cid;
+
+    struct nvme_sqe *slot = &asq()[g_nvme.asq_tail];
+    *slot = *cmd;
+    dsb();
+
+    g_nvme.asq_tail = (g_nvme.asq_tail + 1) % NVME_QUEUE_DEPTH;
+    nvme_ring_sq(0, g_nvme.asq_tail);
+
+    struct nvme_completion cqe;
+    memset(&cqe, 0, sizeof(cqe));
+    int rc = nvme_wait_cqe(acq(), &g_nvme.acq_head, &g_nvme.acq_phase,
+                           NVME_QUEUE_DEPTH, cid, &cqe, 0);
+    if (rc == NVME_OK && result) {
+        *result = cqe.result;
+    }
+    return rc;
+}
+
+static int nvme_io_submit(struct nvme_sqe *cmd, u32 *result)
+{
+    if (!g_nvme.io_ready) {
+        return NVME_E_NOT_RDY;
+    }
+    u16 cid = nvme_alloc_cid();
+    cmd->cid = cid;
+
+    struct nvme_sqe *slot = &iosq()[g_nvme.iosq_tail];
+    *slot = *cmd;
+    dsb();
+
+    g_nvme.iosq_tail = (g_nvme.iosq_tail + 1) % NVME_IO_QUEUE_DEPTH;
+    nvme_ring_sq(g_nvme.iosq_id, g_nvme.iosq_tail);
+
+    struct nvme_completion cqe;
+    memset(&cqe, 0, sizeof(cqe));
+    int rc = nvme_wait_cqe(iocq(), &g_nvme.iocq_head, &g_nvme.iocq_phase,
+                           NVME_IO_QUEUE_DEPTH, cid, &cqe, g_nvme.iocq_id);
+    if (rc == NVME_OK && result) {
+        *result = cqe.result;
+    }
+    return rc;
+}
+
+static int nvme_create_io_queues(void)
+{
+    struct nvme_sqe sqe;
+
+    /* Create I/O completion queue 1 */
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = NVME_ADM_CREATE_CQ;
+    sqe.prp1 = (u64)(u32)gs_iocq_mem;
+    sqe.cdw10 = ((u32)(NVME_IO_QUEUE_DEPTH - 1) << 16) | 1u;
+    /* PC=1, IEN=1, IV=0 */
+    sqe.cdw11 = (1u << 0) | (1u << 1) | (0u << 16);
+    int rc = nvme_admin_submit(&sqe, NULL);
+    if (rc) {
+        printf("nvme: create io cq failed: %d (status 0x%04x)\n",
+               rc, g_nvme.last_status);
+        return rc;
+    }
+
+    /* Create I/O submission queue 1 */
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = NVME_ADM_CREATE_SQ;
+    sqe.prp1 = (u64)(u32)gs_iosq_mem;
+    sqe.cdw10 = ((u32)(NVME_IO_QUEUE_DEPTH - 1) << 16) | 1u;
+    /* PC=1, QPRIO=0, CQID=1 */
+    sqe.cdw11 = (1u << 0) | (1u << 16);
+    rc = nvme_admin_submit(&sqe, NULL);
+    if (rc) {
+        printf("nvme: create io sq failed: %d (status 0x%04x)\n",
+               rc, g_nvme.last_status);
+        return rc;
+    }
+
+    g_nvme.iosq_id = 1;
+    g_nvme.iocq_id = 1;
+    g_nvme.iosq_tail = 0;
+    g_nvme.iocq_head = 0;
+    g_nvme.iocq_phase = 1;
+    g_nvme.io_ready = 1;
+    return NVME_OK;
+}
+
+static void nvme_cache_ctrl(const struct nvme_id_ctrl *id)
+{
+    g_nvme.vid = id->vid;
+    g_nvme.ssvid = id->ssvid;
+    memcpy(g_nvme.sn, id->sn, 20);
+    g_nvme.sn[20] = 0;
+    memcpy(g_nvme.mn, id->mn, 40);
+    g_nvme.mn[40] = 0;
+    memcpy(g_nvme.fr, id->fr, 8);
+    g_nvme.fr[8] = 0;
+    g_nvme.ver = id->ver;
+    g_nvme.nn = id->nn;
+    g_nvme.mdts = id->mdts;
+    g_nvme.sqes = id->sqes;
+    g_nvme.cqes = id->cqes;
+    g_nvme.oncs = id->oncs;
+    g_nvme.vwc = id->vwc;
+    g_nvme.awun = id->awun;
+    g_nvme.awupf = id->awupf;
+    g_nvme.maxcmd = id->maxcmd;
+    g_nvme.oacs = id->oacs;
+    g_nvme.lpa = id->lpa;
+    g_nvme.elpe = id->elpe;
+    g_nvme.frmw = id->frmw;
+    g_nvme.fna = id->fna;
+}
+
+static void nvme_cache_ns(const struct nvme_id_ns *id)
+{
+    g_nvme.nsze = id->nsze;
+    g_nvme.ncap = id->ncap;
+    g_nvme.nuse = id->nuse;
+    g_nvme.nlbaf = id->nlbaf;
+    g_nvme.flbas = id->flbas;
+    g_nvme.lbaf_idx = id->flbas & 0x0f;
+    if (g_nvme.lbaf_idx > id->nlbaf || g_nvme.lbaf_idx >= 16) {
+        g_nvme.lbaf_idx = 0;
+    }
+    g_nvme.lbads = id->lbaf[g_nvme.lbaf_idx].lbads;
+    g_nvme.lba_size = (g_nvme.lbads <= 16) ? (1u << g_nvme.lbads) : 512u;
+}
+
+int nvme_init(void)
+{
+    int rc;
+
+    if (!g_nvme.present) {
+        rc = nvme_probe();
+        if (rc) {
+            return rc;
+        }
+    } else if (g_nvme.msix_pos && g_nvme.msix.cap_pos == 0) {
+        /* re-arm msi-x after a previous nvme_shutdown() */
+        nvme_msix_setup();
+    }
+
+    /* a clean state for the queues: phase tag starts at 1 on a fresh CQ */
+    memset(gs_asq_mem, 0, sizeof(gs_asq_mem));
+    memset(gs_acq_mem, 0, sizeof(gs_acq_mem));
+    memset(gs_iosq_mem, 0, sizeof(gs_iosq_mem));
+    memset(gs_iocq_mem, 0, sizeof(gs_iocq_mem));
+
+    g_nvme.asq_tail = 0;
+    g_nvme.acq_head = 0;
+    g_nvme.acq_phase = 1;
+    g_nvme.iosq_tail = 0;
+    g_nvme.iocq_head = 0;
+    g_nvme.iocq_phase = 1;
+    g_nvme.next_cid = 1;
+    g_nvme.io_ready = 0;
+    g_nvme.present = 1;
+
+    /* Disable the controller before reading CAP/programming queues */
+    NVME_MMIO32(NVME_REG_CC) = 0;
+    dsb();
+    rc = nvme_wait_csts(0, g_nvme.timeout);
+    if (rc) {
+        return rc;
+    }
+
+    g_nvme.cap_lo = NVME_MMIO32(NVME_REG_CAP);
+    g_nvme.cap_hi = NVME_MMIO32(NVME_REG_CAP + 4);
+    g_nvme.vs = NVME_MMIO32(NVME_REG_VS);
+    u32 dstrd = (g_nvme.cap_hi >> 0) & 0x0f;
+    g_nvme.doorbell_stride = 4u << dstrd;
+
+    printf("nvme: cap 0x%08x%08x vs 0x%08x dstrd %u\n",
+           g_nvme.cap_hi, g_nvme.cap_lo, g_nvme.vs, dstrd);
+
+    /* program admin queue attributes and base addresses */
+    u32 aqa = ((u32)(NVME_QUEUE_DEPTH - 1) << 16) |
+              (u32)(NVME_QUEUE_DEPTH - 1);
+    NVME_MMIO32(NVME_REG_AQA) = aqa;
+    NVME_MMIO32(NVME_REG_ASQ) = (u32)gs_asq_mem;
+    NVME_MMIO32(NVME_REG_ASQ + 4) = 0;
+    NVME_MMIO32(NVME_REG_ACQ) = (u32)gs_acq_mem;
+    NVME_MMIO32(NVME_REG_ACQ + 4) = 0;
+    dsb();
+
+    u32 cc = NVME_CC_EN | NVME_CC_CSS_NVM | NVME_CC_MPS_4K |
+             NVME_CC_AMS_RR | NVME_CC_IOSQES_64 | NVME_CC_IOCQES_16;
+    NVME_MMIO32(NVME_REG_CC) = cc;
+    dsb();
+    rc = nvme_wait_csts(1, g_nvme.timeout);
+    if (rc) {
+        return rc;
+    }
+
+    /* unmask all interrupts (INTMS = 0) */
+    NVME_MMIO32(NVME_REG_INTMS) = 0;
+    dsb();
+
+    /* use a dedicated local buffer for identify, queues are already zeroed */
+    static struct nvme_id_ctrl id_ctrl_buf __attribute__((aligned(4096)));
+    memset(&id_ctrl_buf, 0, sizeof(id_ctrl_buf));
+    rc = nvme_identify_ctrl(&id_ctrl_buf);
+    if (rc) {
+        printf("nvme: identify controller failed: %d (status 0x%04x)\n",
+               rc, g_nvme.last_status);
+        return rc;
+    }
+    nvme_cache_ctrl(&id_ctrl_buf);
+
+    printf("nvme: %04x:%04x model \"%s\" serial \"%s\" fw \"%s\"\n",
+           g_nvme.vid, g_nvme.ssvid, g_nvme.mn, g_nvme.sn, g_nvme.fr);
+
+    static struct nvme_id_ns id_ns_buf __attribute__((aligned(4096)));
+    memset(&id_ns_buf, 0, sizeof(id_ns_buf));
+    rc = nvme_identify_ns(1, &id_ns_buf);
+    if (rc) {
+        printf("nvme: identify namespace 1 failed: %d (status 0x%04x)\n",
+               rc, g_nvme.last_status);
+        return rc;
+    }
+    nvme_cache_ns(&id_ns_buf);
+    g_nvme.nvmcap_lo = 0;
+    g_nvme.nvmcap_hi = 0;
+    printf("nvme: ns1 size %llu blocks, lba %u bytes\n",
+           (u64)g_nvme.nsze, g_nvme.lba_size);
+
+    rc = nvme_create_io_queues();
+    if (rc) {
+        return rc;
+    }
+
+    printf("nvme: controller ready\n");
+    return NVME_OK;
+}
+
+void nvme_shutdown(void)
+{
+    if (!g_nvme.present) {
+        return;
+    }
+    if (g_nvme.io_ready) {
+        /* best effort flush before shutdown */
+        (void)nvme_flush(1);
+    }
+
+    /* normal shutdown notification, then disable */
+    u32 cc = NVME_MMIO32(NVME_REG_CC);
+    NVME_MMIO32(NVME_REG_CC) = (cc & ~0x0000c000u) | NVME_CC_SHN_NORMAL;
+    dsb();
+    u64 start = rdtime();
+    while ((NVME_MMIO32(NVME_REG_CSTS) & NVME_CSTS_SHST_MASK) !=
+           (2u << 2)) {
+        if (rdtime() - start > g_nvme.timeout) {
+            break;
+        }
+    }
+    NVME_MMIO32(NVME_REG_CC) = 0;
+    dsb();
+    (void)nvme_wait_csts(0, g_nvme.timeout);
+
+    if (g_nvme.msix_pos) {
+        pci_msix_close(&g_nvme.msix);
+    }
+    g_nvme.io_ready = 0;
+}
+
+int nvme_is_ready(void)
+{
+    return g_nvme.io_ready;
+}
+
+int nvme_identify(u8 cns, u32 nsid, void *buf)
+{
+    if (buf == NULL || ((u32)buf & 0xfff) != 0) {
+        return NVME_E_BAD_ARG;
+    }
+    struct nvme_sqe sqe;
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = NVME_ADM_IDENTIFY;
+    sqe.nsid = nsid;
+    sqe.cdw10 = (u32)cns;
+    nvme_fill_prp((u64)(u32)buf, 4096, &sqe);
+    return nvme_admin_submit(&sqe, NULL);
+}
+
+int nvme_identify_ctrl(struct nvme_id_ctrl *id)
+{
+    return nvme_identify(NVME_ID_CNS_CTRL, 0, id);
+}
+
+int nvme_identify_ns(u32 nsid, struct nvme_id_ns *id)
+{
+    return nvme_identify(NVME_ID_CNS_NS, nsid, id);
+}
+
+int nvme_get_log_page(u32 nsid, u32 log_id, u32 numd, void *buf)
+{
+    if (buf == NULL || ((u32)buf & 0xfff) != 0) {
+        return NVME_E_BAD_ARG;
+    }
+    struct nvme_sqe sqe;
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = NVME_ADM_GET_LOG_PAGE;
+    sqe.nsid = nsid;
+    sqe.cdw10 = (log_id & 0xffu) | ((numd & 0xffffu) << 16);
+    sqe.cdw11 = (numd >> 16) & 0xffffu;
+    nvme_fill_prp((u64)(u32)buf, (numd + 1u) * 4u, &sqe);
+    return nvme_admin_submit(&sqe, NULL);
+}
+
+int nvme_get_features(u32 fid, u32 sel, u32 *out)
+{
+    struct nvme_sqe sqe;
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = NVME_ADM_GET_FEATURES;
+    sqe.cdw10 = (fid & 0xffu) | ((sel & 0x7u) << 8);
+    return nvme_admin_submit(&sqe, out);
+}
+
+int nvme_set_features(u32 fid, u32 cdw11, u32 *out)
+{
+    struct nvme_sqe sqe;
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = NVME_ADM_SET_FEATURES;
+    sqe.cdw10 = fid & 0xffu;
+    sqe.cdw11 = cdw11;
+    return nvme_admin_submit(&sqe, out);
+}
+
+int nvme_admin_passthrough(const struct nvme_sqe *cmd, void *data,
+                           u32 data_len, u32 *result)
+{
+    if (cmd == NULL) {
+        return NVME_E_BAD_ARG;
+    }
+    struct nvme_sqe sqe = *cmd;
+    if (data && data_len) {
+        if (((u32)data & 0xfff) != 0) {
+            return NVME_E_BAD_ARG;
+        }
+        nvme_fill_prp((u64)(u32)data, data_len, &sqe);
+    }
+    return nvme_admin_submit(&sqe, result);
+}
+
+int nvme_read(u32 nsid, u64 lba, u32 nlb, void *buf)
+{
+    if (buf == NULL || nlb == 0 || ((u32)buf & 0xfff) != 0) {
+        return NVME_E_BAD_ARG;
+    }
+    u32 len = nlb * g_nvme.lba_size;
+    if (lba + nlb > g_nvme.nsze) {
+        return NVME_E_BAD_ARG;
+    }
+    struct nvme_sqe sqe;
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = NVME_IO_READ;
+    sqe.nsid = nsid;
+    sqe.cdw10 = (u32)(lba & 0xffffffffu);
+    sqe.cdw11 = (u32)(lba >> 32);
+    sqe.cdw12 = (nlb - 1u) & 0xffffu;
+    nvme_fill_prp((u64)(u32)buf, len, &sqe);
+    return nvme_io_submit(&sqe, NULL);
+}
+
+int nvme_write(u32 nsid, u64 lba, u32 nlb, const void *buf)
+{
+    if (buf == NULL || nlb == 0 || ((u32)buf & 0xfff) != 0) {
+        return NVME_E_BAD_ARG;
+    }
+    u32 len = nlb * g_nvme.lba_size;
+    if (lba + nlb > g_nvme.nsze) {
+        return NVME_E_BAD_ARG;
+    }
+    struct nvme_sqe sqe;
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = NVME_IO_WRITE;
+    sqe.nsid = nsid;
+    sqe.cdw10 = (u32)(lba & 0xffffffffu);
+    sqe.cdw11 = (u32)(lba >> 32);
+    sqe.cdw12 = (nlb - 1u) & 0xffffu;
+    nvme_fill_prp((u64)(u32)buf, len, &sqe);
+    return nvme_io_submit(&sqe, NULL);
+}
+
+int nvme_flush(u32 nsid)
+{
+    struct nvme_sqe sqe;
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = NVME_IO_FLUSH;
+    sqe.nsid = nsid;
+    return nvme_io_submit(&sqe, NULL);
+}
+
+int nvme_io_passthrough(u32 nsid, u8 opcode, u64 lba, u16 nlb,
+                        void *data, u32 data_len, u32 *result)
+{
+    struct nvme_sqe sqe;
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = opcode;
+    sqe.nsid = nsid;
+    sqe.cdw10 = (u32)(lba & 0xffffffffu);
+    sqe.cdw11 = (u32)(lba >> 32);
+    sqe.cdw12 = nlb ? ((u32)(nlb - 1u) & 0xffffu) : 0;
+    if (data && data_len) {
+        if (((u32)data & 0xfff) != 0) {
+            return NVME_E_BAD_ARG;
+        }
+        nvme_fill_prp((u64)(u32)data, data_len, &sqe);
+    }
+    return nvme_io_submit(&sqe, result);
+}
+
+const char *nvme_status_str(u16 status)
+{
+    u8 sc = NVME_SC(status);
+    u8 sct = NVME_SCT(status);
+    if (status == 0 || (status >> 1) == 0) {
+        return "SUCCESS";
+    }
+    if (sct == 0) {
+        switch (sc) {
+        case 0x00: return "SUCCESS";
+        case 0x01: return "INVALID_OPCODE";
+        case 0x02: return "INVALID_FIELD";
+        case 0x04: return "DATA_TRANSFER_ERROR";
+        case 0x05: return "ABORTED_POWER_LOSS";
+        case 0x06: return "INTERNAL_ERROR";
+        case 0x07: return "ABORTED_BY_REQUEST";
+        case 0x0b: return "INVALID_NAMESPACE_OR_FORMAT";
+        case 0x0c: return "COMMAND_SEQUENCE_ERROR";
+        case 0x0d: return "INVALID_SGL_SEGMENT";
+        case 0x0e: return "INVALID_NUM_SGL";
+        case 0x0f: return "DATA_SGL_LENGTH_INVALID";
+        case 0x10: return "METADATA_SGL_LENGTH_INVALID";
+        case 0x11: return "SGL_TYPE_INVALID";
+        case 0x12: return "INVALID_USE_OF_CMB";
+        case 0x13: return "PRP_OFFSET_INVALID";
+        case 0x80: return "LBA_OUT_OF_RANGE";
+        case 0x81: return "CAPACITY_EXCEEDED";
+        case 0x82: return "NAMESPACE_NOT_READY";
+        default:   return "GENERIC_ERROR";
+        }
+    }
+    switch (sct) {
+    case 1: return "COMMAND_SPECIFIC";
+    case 2: return "MEDIA_ERROR";
+    case 3: return "PATH_ERROR";
+    case 7: return "VENDOR_SPECIFIC";
+    default: return "UNKNOWN_SCT";
+    }
+}
+
+const char *nvme_opcode_str(u8 opcode)
+{
+    /* Note: admin and I/O opcodes live in separate namespaces and overlap
+ * numerically (e.g. 0x02 is both admin get-log-page and I/O read), so the
+ * generic helper only names unambiguous I/O opcodes. */
+    switch (opcode) {
+    case NVME_IO_WRITE: return "write";
+    case NVME_IO_READ:  return "read";
+    case NVME_IO_WRITE_ZEROES: return "write-zeroes";
+    case NVME_IO_DATASET_MGMT: return "dataset-mgmt";
+    default: return "unknown";
+    }
+}

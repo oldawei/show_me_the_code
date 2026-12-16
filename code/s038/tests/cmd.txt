@@ -1,0 +1,16 @@
+help
+list
+id-ctrl
+id-ns
+list-ns
+show-regs
+smart-log
+error-log
+get-feature 7
+write 0 2 0x5a
+read 0 2
+flush
+reset
+read 0 2
+admin-passthru 255
+write 100000 1

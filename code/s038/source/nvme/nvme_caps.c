@@ -1,0 +1,277 @@
+#include <string.h>
+#include "riscv.h"
+#include "printf/printf.h"
+#include "nvme.h"
+
+/*
+ * NVMe controller capability dump.
+ *
+ * Decodes:
+ *  - PCI identity and BAR0/MSI-X state (driver side)
+ *  - CAP (controller capabilities) register fields
+ *  - CC (controller configuration) and CSTS (controller status) fields
+ *  - VS (NVMe version)
+ *  - Identify Controller capability fields: MDTS, SQES/CQES, NN, OACS,
+ *    ONCS, FNA, VWC, AWUN/AWUPF, LPA, ELPE
+ *  - Active namespace geometry
+ *  - Supported Admin and I/O commands from the Commands Supported and
+ *    Effects log page (LID 0x05)
+ */
+
+static const char *adm_opcode_name(u8 op)
+{
+    switch (op) {
+    case 0x00: return "Delete I/O Submission Queue";
+    case 0x01: return "Create I/O Submission Queue";
+    case 0x02: return "Get Log Page";
+    case 0x04: return "Delete I/O Completion Queue";
+    case 0x05: return "Create I/O Completion Queue";
+    case 0x06: return "Identify";
+    case 0x08: return "Abort";
+    case 0x09: return "Set Features";
+    case 0x0a: return "Get Features";
+    case 0x0c: return "Asynchronous Event Request";
+    case 0x0d: return "Namespace Management";
+    case 0x0e: return "Firmware Commit";
+    case 0x0f: return "Firmware Image Download";
+    case 0x10: return "Firmware Commit (legacy)";
+    case 0x11: return "Firmware Image Download (legacy)";
+    case 0x14: return "Device Self-test";
+    case 0x15: return "Namespace Attachment";
+    case 0x18: return "Keep Alive";
+    case 0x19: return "Directive Send";
+    case 0x1a: return "Directive Receive";
+    case 0x1c: return "Virtualization Management";
+    case 0x1d: return "NVMe-MI Send";
+    case 0x1e: return "NVMe-MI Receive";
+    case 0x7c: return "Doorbell Buffer Config";
+    case 0x80: return "Format NVM";
+    case 0x81: return "Security Send";
+    case 0x82: return "Security Receive";
+    case 0x84: return "Sanitize";
+    case 0x86: return "Get LBA Status";
+    default:   return "reserved/vendor";
+    }
+}
+
+static const char *io_opcode_name(u8 op)
+{
+    switch (op) {
+    case 0x00: return "Flush";
+    case 0x01: return "Write";
+    case 0x02: return "Read";
+    case 0x04: return "Write Uncorrectable";
+    case 0x05: return "Compare";
+    case 0x08: return "Write Zeroes";
+    case 0x09: return "Dataset Management";
+    case 0x0c: return "Verify";
+    default:   return "reserved/vendor";
+    }
+}
+
+static void print_bit_list(const char *title, u32 bits, const char *const *names,
+                           int nbits)
+{
+    int first = 1;
+    printf("  %-10s: 0x%08x", title, bits);
+    for (int i = 0; i < nbits; ++i) {
+        if (bits & (1u << i)) {
+            printf("%s%s", first ? " (" : ", ", names[i]);
+            first = 0;
+        }
+    }
+    printf("%s\n", first ? "" : ")");
+}
+
+static void show_cap_reg(u32 cap_lo, u32 cap_hi)
+{
+    u64 cap = ((u64)cap_hi << 32) | cap_lo;
+    u32 mqes = cap_lo & 0xffffu;
+    u32 cqr = (cap_lo >> 16) & 1u;
+    u32 to = (cap_lo >> 24) & 0xffu;
+    u32 dstrd = cap_hi & 0xfu;
+    u32 nssrs = (cap_hi >> 4) & 1u;
+    u32 css = ((cap_hi >> 5) & 0xffu);      /* bits 44:37 */
+    u32 bps = (cap_hi >> 13) & 1u;          /* bit 45 */
+    u32 mpsmin = (cap_hi >> 16) & 0xfu;     /* bits 51:48 */
+    u32 mpsmax = (cap_hi >> 20) & 0xfu;     /* bits 55:52 */
+    u32 pmrs = (cap_hi >> 24) & 0xfu;       /* bits 59:56 */
+    u32 cmbs = (cap_hi >> 28) & 0xfu;       /* bits 63:60 */
+
+    printf("CAP register: 0x%08x%08x\n", cap_hi, cap_lo);
+    printf("  MQES    : %u (max queue entries, 0-based=%u)\n", mqes + 1, mqes);
+    printf("  CQR     : %u (%s)\n", cqr,
+           cqr ? "contiguous queues required" : "contiguous queues not required");
+    printf("  TO      : %u (timeout %u ms)\n", to, (to + 1) * 500u);
+    printf("  DSTRD   : %u (doorbell stride %u bytes)\n", dstrd, 4u << dstrd);
+    printf("  NSSRS   : %u (%s)\n", nssrs,
+           nssrs ? "NVM subsystem reset supported" : "not supported");
+    printf("  CSS     : 0x%02x (%s%s%s%s)\n", css,
+           (css & 0x01) ? "NVM" : "",
+           (css & 0x40) ? " + I/O CS specific" : "",
+           (css & 0x80) ? " + admin-only" : "",
+           (css == 0) ? "none" : "");
+    printf("  BPS     : %u (%s)\n", bps,
+           bps ? "boot partition skip" : "no boot partition skip");
+    printf("  MPSMIN  : %u (min page %u bytes)\n", mpsmin, 4096u << mpsmin);
+    printf("  MPSMAX  : %u (max page %u bytes)\n", mpsmax, 4096u << mpsmax);
+    printf("  PMRS    : %u (%s)\n", pmrs,
+           pmrs ? "persistent memory region supported" : "no PMR");
+    printf("  CMBS    : %u (CMB size %u * 4 MiB)\n", cmbs, cmbs ? (1u << cmbs) : 0u);
+    (void)cap;
+}
+
+static void show_cc_reg(u32 cc, u32 csts)
+{
+    u32 en = cc & 1u;
+    u32 css = (cc >> 4) & 7u;
+    u32 mps = (cc >> 7) & 0xfu;
+    u32 ams = (cc >> 11) & 7u;
+    u32 shn = (cc >> 14) & 3u;
+    u32 iosqes = (cc >> 16) & 0xfu;
+    u32 iocqes = (cc >> 20) & 0xfu;
+
+    printf("CC register: 0x%08x\n", cc);
+    printf("  EN      : %u (%s)\n", en, en ? "enabled" : "disabled");
+    printf("  CSS     : %u (%s)\n", css,
+           css == 0 ? "NVM command set" : css == 6 ? "vendor" : "reserved");
+    printf("  MPS     : %u (memory page %u bytes)\n", mps, 4096u << mps);
+    printf("  AMS     : %u (%s)\n", ams,
+           ams == 0 ? "round robin" :
+           ams == 1 ? "weighted RR with urgent" : "reserved");
+    printf("  SHN     : %u (%s)\n", shn,
+           shn == 0 ? "no shutdown" :
+           shn == 1 ? "normal shutdown" :
+           shn == 2 ? "abrupt shutdown" : "reserved");
+    printf("  IOSQES  : %u (submission queue entry %u bytes)\n",
+           iosqes, 1u << iosqes);
+    printf("  IOCQES  : %u (completion queue entry %u bytes)\n",
+           iocqes, 1u << iocqes);
+    printf("CSTS register: 0x%08x\n", csts);
+    printf("  RDY     : %u (%s)\n", csts & 1u,
+           (csts & 1u) ? "ready" : "not ready");
+    printf("  CFS     : %u (%s)\n", (csts >> 1) & 1u,
+           ((csts >> 1) & 1u) ? "controller fatal status" : "ok");
+    printf("  SHST    : %u (%s)\n", (csts >> 2) & 3u,
+           ((csts >> 2) & 3u) == 0 ? "no shutdown" :
+           ((csts >> 2) & 3u) == 1 ? "shutdown in progress" :
+           ((csts >> 2) & 3u) == 2 ? "shutdown complete" : "reserved");
+}
+
+static void show_identify_caps(void)
+{
+    static const char *const oncs_names[8] = {
+        "Compare", "Write Uncorrectable", "Dataset Management",
+        "Write Zeroes", "Save/Select Nonzero Blocks", "Reservations",
+        "Timestamp", "Verify"
+    };
+    static const char *const oacs_names[10] = {
+        "Format NVM", "Security Send/Recv", "Firmware Download",
+        "Firmware Commit", "Device Self-test", "Directive Send/Recv",
+        "NVMe-MI Send/Recv", "Virtualization Mgmt",
+        "Doorbell Buffer Config", "Get LBA Status"
+    };
+    static const char *const lpa_names[8] = {
+        "SMART/Health per namespace", "Commands Supported & Effects log",
+        "Extended data for Get Log Page", "Telemetry host-initiated",
+        "Telemetry controller-initiated", "Telemetry Data Area 4",
+        "Persistent Event Log", "Supported Log Pages (2.0)"
+    };
+
+    u32 max_xfer = g_nvme.mdts ?
+        (1u << (g_nvme.mdts - 1u)) * 4096u : 0;
+    printf("Identify Controller capabilities:\n");
+    printf("  VID/SSVID : 0x%04x/0x%04x  model \"%s\"  fw \"%s\"\n",
+           g_nvme.vid, g_nvme.ssvid, g_nvme.mn, g_nvme.fr);
+    printf("  MDTS      : %u (max transfer %u bytes%s)\n", g_nvme.mdts,
+           max_xfer, g_nvme.mdts ? "" : ", no limit");
+    printf("  SQES/CQES : 0x%02x/0x%02x (SQ min %u max %u, CQ min %u max %u bytes)\n",
+           g_nvme.sqes, g_nvme.cqes,
+           1u << (g_nvme.sqes & 0xf), 1u << (g_nvme.sqes >> 4),
+           1u << (g_nvme.cqes & 0xf), 1u << (g_nvme.cqes >> 4));
+    printf("  NN        : %u namespaces\n", g_nvme.nn);
+    printf("  MAXCMD    : %u\n", g_nvme.maxcmd);
+    printf("  VWC       : 0x%02x (%s)\n", g_nvme.vwc,
+           (g_nvme.vwc & 1) ? "volatile write cache present" : "no VWC");
+    printf("  AWUN/AWUPF: %u/%u (atomic write unit)\n", g_nvme.awun, g_nvme.awupf);
+    print_bit_list("ONCS", g_nvme.oncs, oncs_names, 8);
+    if (g_nvme.oncs & 0xff00u) {
+        printf("  %-10s  0x%04x\n", "ONCS hi", g_nvme.oncs & 0xff00u);
+    }
+    print_bit_list("OACS", g_nvme.oacs, oacs_names, 10);
+    print_bit_list("LPA", g_nvme.lpa, lpa_names, 8);
+    printf("  FNA       : 0x%02x  ELPE: %u  FRMW: 0x%02x\n",
+           g_nvme.fna, g_nvme.elpe, g_nvme.frmw);
+}
+
+static void show_ns_caps(void)
+{
+    printf("Namespace 1 capabilities:\n");
+    printf("  NSZE/NCAP/NUSE : %llu / %llu / %llu blocks\n",
+           (u64)g_nvme.nsze, (u64)g_nvme.ncap, (u64)g_nvme.nuse);
+    printf("  LBA size       : %u bytes (lbaf %u, lbads %u, flbas 0x%02x, nlbaf %u)\n",
+           g_nvme.lba_size, g_nvme.lbaf_idx, g_nvme.lbads,
+           g_nvme.flbas, g_nvme.nlbaf);
+}
+
+static void show_supported_commands(void)
+{
+    static u8 effects[2048] __attribute__((aligned(4096)));
+    memset(effects, 0, sizeof(effects));
+    int rc = nvme_get_log_page(0xffffffffu, 0x05, 511, effects);
+    if (rc) {
+        printf("Commands Supported & Effects log (0x05): unavailable"
+               " (rc=%d status=0x%04x %s)\n",
+               rc, g_nvme.last_status,
+               nvme_status_str(g_nvme.last_status));
+        return;
+    }
+    u32 *eff = (u32 *)effects;
+    printf("Supported Admin commands (log 0x05):\n");
+    for (u32 op = 0; op < 256; ++op) {
+        u32 e = eff[op];
+        if (e & 1u) {
+            printf("  0x%02x %-32s%s%s\n", op, adm_opcode_name((u8)op),
+                   (e & 2u) ? " [LBCC]" : "",
+                   (e & 4u) ? " [NCC]" : "");
+        }
+    }
+    printf("Supported I/O commands (log 0x05):\n");
+    for (u32 op = 0; op < 256; ++op) {
+        u32 e = eff[256 + op];
+        if (e & 1u) {
+            printf("  0x%02x %-32s%s%s\n", op, io_opcode_name((u8)op),
+                   (e & 2u) ? " [LBCC]" : "",
+                   (e & 4u) ? " [NCC]" : "");
+        }
+    }
+}
+
+void nvme_show_caps(void)
+{
+    if (!g_nvme.present) {
+        printf("nvme: no controller present\n");
+        return;
+    }
+
+    u32 cap_lo = *(volatile u32 *)(g_nvme.bar0 + NVME_REG_CAP);
+    u32 cap_hi = *(volatile u32 *)(g_nvme.bar0 + NVME_REG_CAP + 4);
+    u32 vs = *(volatile u32 *)(g_nvme.bar0 + NVME_REG_VS);
+    u32 cc = *(volatile u32 *)(g_nvme.bar0 + NVME_REG_CC);
+    u32 csts = *(volatile u32 *)(g_nvme.bar0 + NVME_REG_CSTS);
+
+    printf("================ NVMe capabilities ================\n");
+    printf("PCI      : %04x:%04x at 0x%08x, BAR0 0x%08x, MSI-X %s (irq base %u)\n",
+           g_nvme.vid, g_nvme.ssvid, g_nvme.pci_base, g_nvme.bar0,
+           g_nvme.use_msix ? "enabled" : "disabled",
+           g_nvme.msix.irq_base);
+    printf("VS       : 0x%08x (%u.%u.%u)\n", vs,
+           (vs >> 16) & 0xffff, (vs >> 8) & 0xff, vs & 0xff);
+
+    show_cap_reg(cap_lo, cap_hi);
+    show_cc_reg(cc, csts);
+    show_identify_caps();
+    show_ns_caps();
+    show_supported_commands();
+    printf("===================================================\n");
+}

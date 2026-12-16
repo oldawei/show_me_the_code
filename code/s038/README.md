@@ -1,0 +1,423 @@
+# Show me the code --- S038.PCIe NVMe 驱动与 CLI
+
+## 开发环境
+
+不清楚如何搭建开发环境的朋友，请参看 S000 - 开发环境搭建：
+
+https://www.bilibili.com/video/BV1Xm4y1V757/
+
+## 代码仓库
+
+github 和 gitee 双平台同步更新！
+
+https://gitee.com/oldawei/show_me_the_code
+
+https://github.com/oldawei/show_me_the_code
+
+## 免责声明
+
+切勿用于生产环境！
+
+因使用不当造成的任何损失，本文作者概不担责！
+
+本项目中的代码，只做学习使用，没有经过严格测试，不保证结果的准确性可靠性！
+
+## NVMe 驱动
+
+本实例在 qemu `riscv32 virt` 平台上实现了对 PCIe NVMe 控制器（`-device nvme`
+，PCI ID `1b36:0010`）的驱动：
+
+- PCIe 探测/BAR 分配复用 `source/driver/pcie/pci.c`（ECAM 配置空间、64 位 BAR、MSI-X）；
+- NVMe 控制器初始化：复位、读取 CAP/VS、配置 AQA/ASQ/ACQ、CC.EN 使能、
+  等待 CSTS.RDY、Identify Controller / Namespace、创建 I/O CQ/SQ（队列深度 16）；
+- 管理命令：Identify、Get Log Page、Get/Set Features、通用 admin passthrough；
+- I/O 命令：Read、Write、Flush（512B/4K LBA，支持多块连续读写，PRP1/PRP2 跨页）；
+- 完成队列轮询回收，MSI-X 向量已使能并注册中断处理函数（可用于统计中断）；
+- 支持正常关机（CC.SHN）与重新初始化（`reset` 命令）。
+
+## 启动自检测试（进入 CLI 之前）
+
+`main()` 在 `nvme_init()` 成功后、`cli_init()` 之前调用 `nvme_selftest()`
+（实现见 `source/nvme/nvme_test.c`），全部测试通过后才打印 `nvme cli ready`
+并进入命令行；若任一测试失败则打印失败项并停在 `while(1)`，不启动 CLI
+（自检期间串口输入会被丢弃，`cli_tick()` 在 `cli_init()` 前处于未就绪状态）。
+
+自检覆盖内容：
+
+| 测试项 | 说明 |
+|---|---|
+| identity | 校验 LBA 大小（2 的幂且 ≤ 4096）、命名空间容量 ≥ 64 块、Identify 数据非空 |
+| single-block rw | LBA 0 写 1 块再读回，逐字节比对递增 pattern |
+| 2-page rw + PRP | 8 KiB 写/读（16×512B），检查 PRP1=缓冲地址，PRP2 直接等于第二个 4 KiB 页（非 PRP 列表） |
+| 4-page rw + PRP list | 16 KiB 写/读（32×512B），检查 PRP2 指向页对齐的 PRP 列表，且列表各项依次为 `PRP1 + n*4096` |
+| single-page PRP | 单页传输时 PRP2 必须为 0（由 `nvme_fill_prp()` 记录到 `g_nvme.prp_last_*` 供检查） |
+| queue wrap | 连续 98 条命令（> 队列深度 16 的三倍），验证 I/O SQ/CQ 回绕和 phase tag 翻转后数据仍正确 |
+| flush | 提交 Flush 命令并检查成功 |
+| negative checks | NULL 缓冲、非页对齐缓冲、nlb=0、越界 LBA 必须被驱动拒绝（不触碰设备） |
+
+QEMU 实测输出示例（位于 `nvme: controller ready` 之后）：
+
+```
+nvme-selftest: starting
+nvme-selftest: identity ok (1b36:1af4, 32768 LBAs x 512 B)
+nvme-selftest: single-block rw ok (lba 0, 512 bytes)
+nvme-selftest: 2-page rw ok (16 LBAs = 8192 bytes, prp2 0x8010b000)
+nvme-selftest: 4-page rw ok (32 LBAs = 16384 bytes, prp2 list 0x80104000)
+nvme-selftest: prp usage ok (1 page -> prp2 clear, 2 pages -> prp2=page2, >2 pages -> prp list)
+nvme-selftest: queue wrap ok (98 commands > depth 16)
+nvme-selftest: flush ok
+nvme-selftest: negative checks ok
+nvme-selftest: all tests passed
+
+nvme cli ready, type 'help' for commands
+nvme>
+```
+
+PRP 规则说明（NVMe 规范）：传输不超过 4 KiB 时只用 PRP1；跨 2 页时 PRP2 直接
+指向第二页；跨 3 页及以上时 PRP2 指向 PRP 列表页，列表第 0 项为第三页地址。
+
+若未插入 `-device nvme`，`nvme_init()` 返回 `NVME_E_NO_DEV(-3)`，跳过自检，
+仍进入 CLI 以便查看 `list` 等命令提示 "No NVMe devices found"。
+
+## CLI 接口
+
+基于 UART 接收中断 + 定时器节拍的字符型命令行（`source/cli/cli.c`），
+NVMe 具体命令在 `source/nvme/nvme_cli.c` 中注册。支持命令名补全前缀匹配和 `help`：
+
+| 命令 | 说明 |
+|---|---|
+| `help [cmd]` | 列出/查看命令帮助 |
+| `list` | 列出 NVMe 控制器和命名空间（类似 nvme-cli `list`） |
+| `id-ctrl` | Identify Controller，打印 vid/ssvid/sn/mn/fr/mdts 等字段 |
+| `id-ns [nsid]` | Identify Namespace，打印 nsze/ncap/nuse 和 LBA Format 列表 |
+| `list-ns` | 扫描并列出活动的命名空间 |
+| `caps` | 打印 NVMe 设备支持的能力集（CAP/CC/CSTS 寄存器、Identify 能力字段、支持的 Admin/IO 命令） |
+| `show-regs` | 读取并解码控制器寄存器（CAP/VS/CC/CSTS/AQA/ASQ/ACQ 等） |
+| `get-feature <fid> [sel]` | Get Features，例如 `get-feature 7` 读取队列数 |
+| `set-feature <fid> <val>` | Set Features，例如 `set-feature 4 0x100` 设置温度阈值 |
+| `get-log <id> [numd] [nsid]` | Get Log Page 并转储十六进制 |
+| `smart-log` | SMART / Health 日志（温度、数据单元、上电时间等） |
+| `error-log [n]` | 错误日志 |
+| `read <lba> [nlb]` | 读取逻辑块（LBA 以当前 LBA 大小为单位，最多 128 块） |
+| `write <lba> [nlb] [pattern]` | 写入逻辑块，数据为 pattern+i 的递增字节 |
+| `flush [nsid]` | Flush 命令 |
+| `admin-passthru <op> [nsid] [cdw10..15] [data_len]` | 通用 Admin 命令 |
+| `io-passthru <op> <nsid> <lba> [nlb] [data_len]` | 通用 NVM I/O 命令 |
+| `reset` | 正常关机后重新初始化控制器 |
+| `selftest [nsid]` | 启动设备自检 |
+
+## 能力集输出：`caps` 与启动时自动打印
+
+控制器初始化完成后（`nvme: controller ready` 之后、自检测试之前）会自动打印一次
+能力集；进入 CLI 后也可以随时执行 `caps` 重新打印。实现位于
+`source/nvme/nvme_caps.c` 的 `nvme_show_caps()`。
+
+### 打印内容
+
+1. **PCI / 版本 / MSI-X 状态**
+   - PCI 设备 ID 和 ECAM 地址、BAR0 地址、MSI-X 是否使能及 IRQ base
+   - VS 寄存器解码为 `主版本.次版本.修订`，如 `0x00010400` → `1.4.0`
+
+2. **CAP（Controller Capabilities，64 位）寄存器逐字段解码**
+   - `MQES`：最大队列深度
+   - `CQR`：是否要求连续队列
+   - `TO`：超时值（500ms 单位）
+   - `DSTRD`：doorbell 步长（`4 << DSTRD` 字节）
+   - `NSSRS`：是否支持 NVM Subsystem Reset
+   - `CSS`：支持的 Command Set（bit0 NVM、bit6 I/O CS specific、bit7 admin-only）
+   - `BPS`：Boot Partition Skip
+   - `MPSMIN` / `MPSMAX`：最小/最大内存页大小
+   - `PMRS` / `CMBS`：持久内存区和 CMB 大小
+
+3. **CC（Controller Configuration）与 CSTS（Controller Status）寄存器**
+   - CC：`EN`、`CSS`、`MPS`、`AMS`、`SHN`、`IOSQES`/`IOCQES`
+   - CSTS：`RDY`、`CFS`、`SHST`
+
+4. **Identify Controller 能力字段**
+   - `VID/SSVID`、型号、固件版本
+   - `MDTS`（最大传输大小，字节数）
+   - `SQES`/`CQES`（队列项最小/最大字节数）
+   - `NN`（命名空间数）、`MAXCMD`
+   - `VWC`：易失写缓存
+   - `AWUN`/`AWUPF`：原子写单元
+   - `ONCS`：NVM 命令集支持（Compare、Write Uncorrectable、Dataset Management、
+     Write Zeroes、Save/Select Nonzero Blocks、Reservations、Timestamp、Verify）
+   - `OACS`：Admin 命令集支持（Format NVM、Security、Firmware、Self-test、
+     Directive、NVMe-MI、Virtualization、Doorbell Buffer Config、Get LBA Status）
+   - `LPA`：Log Page Attributes（SMART per namespace、Commands Supported & Effects
+     log、Extended data、Telemetry、Persistent Event Log 等）
+   - `FNA`、`ELPE`、`FRMW`
+
+5. **当前命名空间几何参数**
+   - `NSZE`/`NCAP`/`NUSE`、LBA 大小、当前 LBA Format 索引
+
+6. **控制器实际支持的命令列表**
+   - 读取 Commands Supported and Effects 日志页（LID 0x05，2048 字节），
+     逐条列出 Admin 命令和 I/O 命令的 opcode、名称，以及 `[LBCC]`（逻辑块内容
+     变更）和 `[NCC]`（命名空间能力变更）标志
+
+### 实测输出示例（QEMU 9.2.4 `-device nvme`）
+
+```
+================ NVMe capabilities ================
+PCI      : 1b36:1af4 at 0x00020000, BAR0 0x40000000, MSI-X enabled (irq base 128)
+VS       : 0x00010400 (1.4.0)
+CAP register: 0x004018200f0107ff
+  MQES    : 2048 (max queue entries, 0-based=2047)
+  CQR     : 1 (contiguous queues required)
+  TO      : 15 (timeout 8000 ms)
+  DSTRD   : 0 (doorbell stride 4 bytes)
+  NSSRS   : 0 (not supported)
+  CSS     : 0xc1 (NVM + I/O CS specific + admin-only)
+  BPS     : 0 (no boot partition skip)
+  MPSMIN  : 0 (min page 4096 bytes)
+  MPSMAX  : 4 (max page 65536 bytes)
+  PMRS    : 0 (no PMR)
+  CMBS    : 0 (CMB size 0 * 4 MiB)
+CC register: 0x00460001
+  EN      : 1 (enabled)
+  CSS     : 0 (NVM command set)
+  MPS     : 0 (memory page 4096 bytes)
+  AMS     : 0 (round robin)
+  SHN     : 0 (no shutdown)
+  IOSQES  : 6 (submission queue entry 64 bytes)
+  IOCQES  : 4 (completion queue entry 16 bytes)
+CSTS register: 0x00000001
+  RDY     : 1 (ready)
+  CFS     : 0 (ok)
+  SHST    : 0 (no shutdown)
+Identify Controller capabilities:
+  VID/SSVID : 0x1b36/0x1af4  model "QEMU NVMe Ctrl ..."  fw "9.2.4"
+  MDTS      : 7 (max transfer 262144 bytes)
+  SQES/CQES : 0x66/0x44 (SQ min 64 max 64, CQ min 16 max 16 bytes)
+  NN        : 256 namespaces
+  MAXCMD    : 0
+  VWC       : 0x07 (volatile write cache present)
+  AWUN/AWUPF: 0/0 (atomic write unit)
+  ONCS      : 0x0000075d (Compare, Dataset Management, Write Zeroes, ...)
+  OACS      : 0x0000012a (Security Send/Recv, Firmware Commit, Directive Send/Recv, ...)
+  LPA       : 0x00000007 (SMART/Health per namespace, Commands Supported & Effects log, ...)
+  FNA       : 0x00  ELPE: 0  FRMW: 0x03
+Namespace 1 capabilities:
+  NSZE/NCAP/NUSE : 32768 / 32768 / 32768 blocks
+  LBA size       : 512 bytes (lbaf 0, lbads 9, flbas 0x00, nlbaf 7)
+Supported Admin commands (log 0x05):
+  0x00 Delete I/O Submission Queue
+  0x01 Create I/O Submission Queue
+  0x02 Get Log Page
+  ...
+  0x06 Identify
+  0x09 Set Features
+  0x0a Get Features
+  ...
+  0x80 Format NVM                       [LBCC]
+Supported I/O commands (log 0x05):
+  0x00 Flush                            [LBCC]
+  0x01 Write                            [LBCC]
+  0x02 Read
+  0x04 Write Uncorrectable
+  0x05 Compare
+  0x08 Write Zeroes                     [LBCC]
+  0x09 Dataset Management               [LBCC]
+  0x0c Verify
+===================================================
+```
+
+说明：Commands Supported and Effects 日志页不可用时（例如设备不支持 LPA bit1
+或 LID 0x05），`caps` 会打印 `Commands Supported & Effects log (0x05): unavailable`
+并继续输出其余能力信息。
+
+## CLI 命令详解：get-feature / set-feature / get-log
+
+### 1. `get-feature <fid> [sel]`
+
+读取控制器特性（NVMe Admin 命令 Get Features，opcode 0x0A）。对应 nvme-cli 的
+`nvme get-feature`。
+
+**参数**
+
+| 参数 | 说明 |
+|---|---|
+| `fid` | Feature Identifier，十进制或 `0x` 十六进制，范围 0x00~0xFF，对应 CDW10[7:0] |
+| `sel` | 可选，Select 字段（0=当前值，1=默认值，2=已保存值，3=支持值），对应 CDW10[10:8]，默认 0 |
+
+**输出**
+
+- 成功：`get-feature: fid 0x07 = 0x003f003f`，值为 32 位（命令完成队列 DW0 的 result 字段）
+- 当 `fid=0x07`（Number of Queues）时额外解码：高 16 位为最大完成队列数（NCQR），
+  低 16 位为最大提交队列数（NSQR），均为 0-based，实际数量要 +1
+- 失败：`get-feature: failed rc=<驱动返回码> status=0x<完成状态> (<状态字符串>)`
+
+**示例（QEMU NVMe 实测）**
+
+```
+nvme> get-feature 7
+get-feature: fid 0x07 = 0x003f003f
+  ncqr 63 nsqr 63
+nvme> get-feature 0x07 1
+get-feature: fid 0x07 = 0x003f003f
+  ncqr 63 nsqr 63
+nvme> get-feature 0x08
+get-feature: fid 0x08 = 0x00000000
+nvme> get-feature 0x04
+get-feature: fid 0x04 = 0x00000157
+```
+
+**常用 FID 值**
+
+| FID | 名称 | 说明 |
+|---|---|---|
+| 0x01 | Arbitration | 仲裁机制 |
+| 0x02 | Power Management | 电源管理 |
+| 0x04 | Temperature Threshold | 温度阈值（如 0x157 = 343 K） |
+| 0x05 | Error Recovery | 错误恢复 |
+| 0x07 | Number of Queues | 队列数（本驱动会解码 NCQR/NSQR） |
+| 0x08 | Interrupt Coalescing | 中断合并 |
+| 0x09 | Interrupt Vector Configuration | 中断向量配置 |
+| 0x0B | Asynchronous Event Configuration | 异步事件配置 |
+
+### 2. `set-feature <fid> <value>`
+
+设置控制器特性（NVMe Admin 命令 Set Features，opcode 0x09）。对应 nvme-cli 的
+`nvme set-feature`。
+
+**参数**
+
+| 参数 | 说明 |
+|---|---|
+| `fid` | Feature Identifier，0x00~0xFF，对应 CDW10[7:0] |
+| `value` | 特性的 32 位参数值，直接写入 CDW11（十进制或 `0x` 十六进制） |
+
+**输出**
+
+- 成功：`set-feature: fid 0x04 = 0x0000012c`（回显写入的 value）
+- 失败：`set-feature: failed rc=<返回码> status=0x<完成状态> (<状态字符串>)`
+
+**示例（QEMU NVMe 实测）**
+
+```
+nvme> set-feature 0x04 0x12c
+set-feature: fid 0x04 = 0x0000012c
+nvme> get-feature 0x04
+get-feature: fid 0x04 = 0x0000012c
+nvme> set-feature 0x07 0x00030003
+set-feature: failed rc=-5 status=0x8019 (COMMAND_SEQUENCE_ERROR)
+```
+
+说明：QEMU 中 Temperature Threshold（fid 0x04）可读写，设置后可立即用
+`get-feature 0x04` 读到新值；而 Number of Queues（fid 0x07）在 I/O 队列创建之后
+再修改会返回 `COMMAND_SEQUENCE_ERROR`，这是规范要求的行为，并非驱动错误。
+
+**注意**：value 直接对应 CDW11，部分特性需要把多个字段打包进这一个 32 位值
+（例如 Interrupt Coalescing 的 THR 在低 8 位、TIME 在高 8 位）。
+
+### 3. `get-log <log_id> [numd] [nsid]`
+
+读取日志页（NVMe Admin 命令 Get Log Page，opcode 0x02），十六进制转储。对应
+nvme-cli 的 `nvme get-log`。
+
+**参数**
+
+| 参数 | 说明 | 默认值 |
+|---|---|---|
+| `log_id` | 日志页 ID（LID），0x00~0xFF | 必填 |
+| `numd` | 读取的 DWORD 数减 1（0-based）；实际字节数 = `(numd + 1) * 4`，最大 255（即 1024 字节） | 127（512 字节） |
+| `nsid` | 命名空间 ID，控制器级日志填 `0xffffffff` | `0xffffffff` |
+
+**输出**：每行 16 字节的十六进制转储，行首为偏移；若命令失败打印
+`get-log: failed rc=<返回码> status=0x<完成状态> (<状态字符串>)`。
+
+**示例（QEMU NVMe 实测）**
+
+```
+nvme> get-log 1 15
+0000: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+...
+0030: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+nvme> get-log 2 63
+0000: 02 43 01 00 00 00 00 00 00 00 00 00 00 00 00 00
+0010: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+...
+00f0: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+nvme> get-log 3 15
+0000: 01 00 00 00 00 00 00 00 31 2e 30 20 20 20 20 20
+0010: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+...
+0030: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+nvme> get-log 5 15
+0000: 01 00 00 00 01 00 00 00 01 00 00 00 00 00 00 00
+...
+0030: 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+nvme> get-log 0x99 15
+get-log: failed rc=-5 status=0x8004 (INVALID_FIELD)
+```
+
+**常用 LID 值**
+
+| LID | 名称 | 建议 numd | 说明 |
+|---|---|---|---|
+| 0x01 | Error Information | 15（64 字节） | 错误日志；也可用 `error-log` 命令 |
+| 0x02 | SMART / Health Information | 127（512 字节） | 温度、数据单元等；也可用 `smart-log` 命令（解码输出） |
+| 0x03 | Firmware Slot Information | 127 | 当前激活固件槽与版本（示例中 `31 2e 30` 即 "1.0"） |
+| 0x05 | Commands Supported and Effects | 1023（最大 4096） | 本命令的缓冲最大 1024 字节，`numd` 会被截断到 255 |
+| 0x06 | Device Self-test | 不可用时返回 `INVALID_FIELD` | 需要控制器支持 |
+| 0x99（未定义） | - | - | 返回 `INVALID_FIELD` |
+
+**错误码说明**
+
+| status 字段 | 含义 | 常见原因 |
+|---|---|---|
+| `0x8003` | INVALID_OPCODE | 不存在的 Admin opcode |
+| `0x8004` / `0x8005` | INVALID_FIELD | 不支持的 log_id（如 0x00、未定义 LID），或参数超范围 |
+| `0x8019` | COMMAND_SEQUENCE_ERROR | 当前状态下不允许该 Set Features（如已建队列后改 fid 0x07） |
+
+`rc=-5` 为驱动错误码 `NVME_E_STATUS`，表示命令已发出但设备返回了非零状态字段；
+状态字段解释见 `nvme_status_str()`。
+
+## 演示
+
+1. cd code/s038/
+
+2. make
+
+3. make qemu
+
+4. 在串口输入命令，例如：
+
+```
+help
+list
+id-ctrl
+id-ns
+show-regs
+smart-log
+write 0 2 0x5a
+read 0 2
+flush
+reset
+```
+
+退出 qemu: **Ctrl** + **a** + **x**
+
+也可以使用脚本自动运行并保存日志：
+
+```sh
+./run_test.sh tests/cmd.txt 30
+```
+
+## 目录结构
+
+```
+source/nvme/nvme.h       NVMe 寄存器/数据结构/驱动接口定义
+source/nvme/nvme.c       NVMe 控制器驱动
+source/nvme/nvme_cli.c   NVMe CLI 命令实现
+source/cli/cli.c         命令行解释器
+source/driver/pcie/      PCIe ECAM/BAR/MSI-X 驱动（复用 s025）
+source/platform/         APLIC/IMSIC/ACLINT/RISC-V virt 平台代码
+```
+
+## 主页
+
+更多信息，请关注B站 **芯片人阿伟**：
+
+https://space.bilibili.com/243180540
