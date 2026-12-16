@@ -374,57 +374,253 @@ struct nvme_dev {
 
 extern struct nvme_dev g_nvme;
 
-/* Driver lifecycle */
+/*
+ * Driver lifecycle
+ *
+ * All functions return NVME_OK (0) or a negative enum nvme_err value unless
+ * noted otherwise. The driver is a singleton operating on g_nvme; calls are
+ * synchronous (one command in flight per queue) and must be serialised by
+ * the caller.
+ */
+
+/*
+ * Locate the NVMe PCI function (1b36:0010), map its BAR0 and set up MSI-X.
+ * Returns NVME_OK on success, NVME_E_NO_DEV if the device is absent or
+ * negative on error. Idempotent: a second call after a successful probe
+ * returns NVME_OK without re-programming BARs.
+ */
 int  nvme_probe(void);
+
+/*
+ * Bring the controller to a working state: disable, program AQA/ASQ/ACQ,
+ * enable CC, Identify Controller/Namespace, create the I/O queue pair.
+ * Probes the device first if needed. Returns NVME_OK or a negative error.
+ */
 int  nvme_init(void);
+
+/*
+ * Flush cached data (best effort), request a normal shutdown (CC.SHN),
+ * disable the controller and close the MSI-X vectors. Safe to call when the
+ * device is not present (no-op). A later nvme_init() re-arms MSI-X.
+ */
 void nvme_shutdown(void);
+
+/*
+ * Non-zero when the controller is initialised and the I/O queue pair is
+ * usable; 0 before nvme_init() succeeded or after nvme_shutdown().
+ */
 int  nvme_is_ready(void);
+
+/*
+ * Interrupt handlers. Registered with APLIC/IMSIC as MSI-X vector 0
+ * (admin) and vector 1 (I/O). Only count notifications; completions are
+ * still reaped by polling. Return 0.
+ *  irq - interrupt number delivered by the IMSIC (unused, for signature)
+ */
 int  nvme_irq_handler(int irq);
 int  nvme_admin_irq_handler(int irq);
 int  nvme_io_irq_handler(int irq);
+
 /* Print controller capabilities (CAP/CC/CSTS/Identify/supported commands) */
 void nvme_show_caps(void);
 
 /* SGL support for the I/O queue */
+
+/* Non-zero when Identify SGLS bit0 advertises SGL support for the NVM set. */
 int  nvme_sgl_supported(void);
+
+/*
+ * Select the data-pointer mode used by I/O commands.
+ *  mode - enum nvme_sgl_mode: NVME_SGL_OFF (PRP), NVME_SGL_SINGLE or
+ *         NVME_SGL_SEGMENT.
+ * Returns NVME_OK, NVME_E_BAD_ARG for an unknown mode, or NVME_E_ERROR when
+ * SGL is selected but the controller does not support it.
+ */
 int  nvme_set_sgl_mode(int mode);
+
+/* Current I/O data-pointer mode (enum nvme_sgl_mode). */
 int  nvme_get_sgl_mode(void);
+
+/* Human-readable name for a mode ("prp", "sgl-single", "sgl-segment"). */
 const char *nvme_sgl_mode_str(int mode);
 
 /* Admin interface */
+
+/*
+ * Identify (admin opcode 0x06).
+ *  cns  - Identify CNS value (NVME_ID_CNS_NS, NVME_ID_CNS_CTRL, ...)
+ *  nsid - namespace id (0 for controller identify)
+ *  buf  - 4 KiB, 4 KiB-aligned output buffer for the 4096-byte structure
+ * Returns NVME_OK or a negative error; NVME_E_BAD_ARG if buf is NULL or
+ * not page aligned.
+ */
 int  nvme_identify(u8 cns, u32 nsid, void *buf);
+
+/*
+ * Identify Controller wrapper. id must point at a 4 KiB-aligned 4096-byte
+ * buffer; the result is copied into struct nvme_id_ctrl.
+ */
 int  nvme_identify_ctrl(struct nvme_id_ctrl *id);
+
+/*
+ * Identify Namespace wrapper. nsid is the namespace id (1 for /dev/nvme0n1);
+ * id must be 4 KiB-aligned and receive the 4096-byte identify structure.
+ */
 int  nvme_identify_ns(u32 nsid, struct nvme_id_ns *id);
+
+/*
+ * Get Log Page (admin opcode 0x02).
+ *  nsid   - namespace id, or 0xffffffff for controller-wide logs
+ *  log_id - log page identifier (LID), e.g. 0x01 error, 0x02 SMART, 0x05
+ *           commands supported and effects
+ *  numd   - number of 32-bit dwords minus one (0-based); bytes = (numd+1)*4
+ *  buf    - 4 KiB-aligned output buffer large enough for (numd+1)*4 bytes
+ * Returns NVME_OK or a negative error.
+ */
 int  nvme_get_log_page(u32 nsid, u32 log_id, u32 numd, void *buf);
+
+/*
+ * Get Features (admin opcode 0x0a).
+ *  fid - Feature Identifier (FID), e.g. NVME_FID_NUM_QUEUES
+ *  sel - Select field (0=current, 1=default, 2=saved, 3=supported)
+ *  out - optional pointer receiving the 32-bit result (may be NULL)
+ * Returns NVME_OK or a negative error.
+ */
 int  nvme_get_features(u32 fid, u32 sel, u32 *out);
+
+/*
+ * Set Features (admin opcode 0x09).
+ *  fid    - Feature Identifier (FID)
+ *  cdw11  - 32-bit feature-specific value written to CDW11
+ *  out    - optional pointer receiving the command result (may be NULL)
+ * Returns NVME_OK or a negative error.
+ */
 int  nvme_set_features(u32 fid, u32 cdw11, u32 *out);
+
+/*
+ * Format NVM (admin opcode 0x80).
+ *  nsid - namespace to format (1 for /dev/nvme0n1)
+ *  lbaf - LBA format index (use nvme_lbaf_for_size() to find one)
+ *  mset - metadata setting (0 = transferred as part of LBA)
+ *  pi   - protection information setting (0 = disabled)
+ *  ses  - secure erase setting (0 none, 1 user data erase, 2 crypto erase)
+ * On success the namespace identity cache (lba_size/lbads/nsze) is refreshed;
+ * the namespace contents are erased. Returns NVME_OK or negative error.
+ */
 int  nvme_format_nvm(u32 nsid, u32 lbaf, u32 mset, u32 pi, u32 ses);
+
+/*
+ * Raw admin command passthrough.
+ *  cmd      - SQE template; cid and PRP/SGL fields are filled by the driver
+ *  data     - optional 4 KiB-aligned DMA buffer (ignored when NULL)
+ *  data_len - length of data in bytes (0 when no data transfer)
+ *  result   - optional pointer receiving CQE DW0 (result) (may be NULL)
+ * Returns NVME_OK or a negative error.
+ */
 int  nvme_admin_passthrough(const struct nvme_sqe *cmd, void *data,
                             u32 data_len, u32 *result);
 
 /* Format/lba helpers */
+
+/* Active logical block size in bytes (512/1024/2048/4096); 0 if unknown. */
 u32  nvme_lba_size(void);
+
+/*
+ * Find the LBA format index whose block size equals bytes by re-reading
+ * Identify Namespace for nsid 1. Returns the index (>= 0) or -1 if the
+ * namespace does not offer that block size or identify fails.
+ */
 int  nvme_lbaf_for_size(u32 bytes);
 
 /* I/O interface */
+
+/*
+ * Read nlb logical blocks starting at lba into buf (I/O opcode 0x02).
+ *  nsid - namespace id (1)
+ *  lba  - starting logical block address (64-bit)
+ *  nlb  - number of logical blocks, >= 1; lba+nlb must not exceed nsze
+ *  buf  - 4 KiB-aligned buffer of at least nlb * lba_size bytes
+ * Uses the configured data-pointer mode (PRP or SGL).
+ * Returns NVME_OK, NVME_E_BAD_ARG for invalid arguments, NVME_E_NOT_RDY if
+ * the controller is not ready, or NVME_E_STATUS/TIMEOUT from the device.
+ */
 int  nvme_read(u32 nsid, u64 lba, u32 nlb, void *buf);
+
+/*
+ * Write nlb logical blocks starting at lba from buf (I/O opcode 0x01).
+ * Parameters and return values match nvme_read(); buf must stay valid until
+ * the call returns.
+ */
 int  nvme_write(u32 nsid, u64 lba, u32 nlb, const void *buf);
+
+/*
+ * Flush the namespace write cache (I/O opcode 0x00).
+ *  nsid - namespace id (1)
+ * Returns NVME_OK or a negative error.
+ */
 int  nvme_flush(u32 nsid);
-/* Write Zeroes: zero nlb logical blocks starting at lba; deac=1 deallocates */
+
+/*
+ * Write Zeroes (I/O opcode 0x08): zero nlb logical blocks starting at lba.
+ *  nsid - namespace id (1)
+ *  lba  - starting LBA
+ *  nlb  - number of blocks, 1..65536; lba+nlb must not exceed nsze
+ *  deac - non-zero sets the DEAC bit requesting deallocation of the blocks
+ * Requires ONCS Write Zeroes support. No data buffer is transferred.
+ * Returns NVME_OK, NVME_E_BAD_ARG, NVME_E_NOT_RDY or NVME_E_ERROR.
+ */
 int  nvme_write_zeroes(u32 nsid, u64 lba, u32 nlb, int deac);
-/* Dataset Management / deallocate: ranges of (slba, nlb) */
+
+/*
+ * Dataset Management / deallocate (I/O opcode 0x09).
+ *  nsid       - namespace id (1)
+ *  ranges     - 4 KiB-aligned array of range descriptors (slba, 0-based nlb)
+ *  nranges    - number of range descriptors, 1..256
+ *  deallocate - non-zero requests deallocation (sets the AD attribute bit)
+ *  idr/idw    - non-zero sets the IDR / IDW attribute bits
+ *  ad         - non-zero sets the AD attribute bit explicitly
+ * Each range must lie inside the namespace. Deallocation is advisory per
+ * the NVMe spec: the backend may keep old data or return zeros.
+ * Returns NVME_OK, NVME_E_BAD_ARG, NVME_E_NOT_RDY or NVME_E_ERROR.
+ */
 int  nvme_dataset_mgmt(u32 nsid, const struct nvme_dsm_range *ranges,
                        u32 nranges, int deallocate, int idr, int idw, int ad);
+
+/*
+ * Deallocate a single contiguous range (nsid, lba, nlb blocks) using a
+ * driver-owned aligned range descriptor. nlb is 1..65536.
+ */
 int  nvme_deallocate(u32 nsid, u64 lba, u32 nlb);
+
 /* Capability helpers for the above commands (from ONCS / VWC) */
+
+/* Non-zero when Identify ONCS advertises the respective command. */
 int  nvme_write_zeroes_supported(void);
 int  nvme_dsm_supported(void);
+
+/* Non-zero when Identify VWC bit0 reports a volatile write cache. */
 int  nvme_write_cache_present(void);
+
+/*
+ * Raw I/O command passthrough.
+ *  nsid     - namespace id
+ *  opcode   - NVM command opcode (e.g. 0x01 write, 0x02 read)
+ *  lba      - starting LBA
+ *  nlb      - number of logical blocks (0 for no data / non-RW commands)
+ *  data     - optional 4 KiB-aligned DMA buffer (ignored when NULL)
+ *  data_len - length of data in bytes
+ *  result   - optional pointer receiving CQE DW0 (may be NULL)
+ * Returns NVME_OK or a negative error.
+ */
 int  nvme_io_passthrough(u32 nsid, u8 opcode, u64 lba, u16 nlb,
                          void *data, u32 data_len, u32 *result);
 
 /* Utilities */
+
+/* Human-readable text for a completion status field (bit0 phase ignored). */
 const char *nvme_status_str(u16 status);
+
+/* Human-readable name for an unambiguous NVM I/O opcode. */
 const char *nvme_opcode_str(u8 opcode);
 
 /* Pre-CLI self-test: returns 0 when all checks pass */

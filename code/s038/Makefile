@@ -7,7 +7,8 @@ SZ 			= $(PREFIX)size
 FE 			= $(PREFIX)readelf
 
 ifeq ($(OS),Windows_NT)
-DD			= dd
+# Windows has no /dev/zero-aware dd; use the busybox from Build-Tools
+DD			= busybox dd
 else
 DD			= dd
 endif
@@ -71,6 +72,7 @@ DEPS = $(SRCS:%.c=$(BUILD_DIR)/%.d) $(ASMS:%.S=$(BUILD_DIR)/%.d)
 -include $(DEPS)
 
 $(BUILD_DIR)/nvme.img:
+	@mkdir -p $(BUILD_DIR)
 	${DD} if=/dev/zero of=$@ bs=1M count=16
 
 qemu: ${BIN_NAME}.elf $(BUILD_DIR)/nvme.img
