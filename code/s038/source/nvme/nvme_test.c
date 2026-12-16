@@ -1,6 +1,9 @@
 #include <string.h>
 #include "riscv.h"
 #include "printf/printf.h"
+#include "pci.h"
+#include "aplic.h"
+#include "imsic.h"
 #include "nvme.h"
 
 /*
@@ -271,6 +274,97 @@ static int test_flush(void)
     return 0;
 }
 
+/*
+ * 6b. MSI-X interrupt checks.
+ *
+ * Admin queue and I/O queue use distinct MSI-X vectors (vector 0 and
+ * vector 1), which must map to distinct IMSIC interrupt numbers. Verifies
+ * the configuration (capability enabled/unmasked, both table entries
+ * pointing at the IMSIC with different msg_data values) and real assertion:
+ * an admin completion (Identify) must bump only admin_irq_count, and an I/O
+ * completion (Flush) must bump only io_irq_count.
+ */
+static int test_msix(void)
+{
+    if (!g_nvme.use_msix) {
+        return st_fail("msi-x not enabled on controller");
+    }
+    if (g_nvme.msix.irq_base == 0 || g_nvme.msix.irq_used < 2) {
+        return st_fail("msi-x did not allocate two vectors");
+    }
+    u16 ctrl = pci_config_read16(g_nvme.msix_pos + 2);
+    if (!(ctrl & MSIX_ENABLE_BIT)) {
+        return st_fail("msi-x capability enable bit clear");
+    }
+    if (ctrl & MSIX_MASK_BIT) {
+        return st_fail("msi-x function mask bit set");
+    }
+    if (g_nvme.admin_irq_no == g_nvme.io_irq_no) {
+        return st_fail("admin and io share the same irq number");
+    }
+    if (g_nvme.admin_irq_no < APLIC_MSIX0_IRQ || g_nvme.admin_irq_no >= 256 ||
+        g_nvme.io_irq_no < APLIC_MSIX0_IRQ || g_nvme.io_irq_no >= 256) {
+        return st_fail("msi-x irq number out of range");
+    }
+
+    /* both table entries: address = IMSIC MMIO page of hart 0, data = irq */
+    volatile struct pci_msix_tbl *tbl =
+        (volatile struct pci_msix_tbl *)g_nvme.msix.tbl_addr;
+    u32 imsic_addr = imsic_get_addr(APLIC_MACHINE, 0);
+    for (int v = 0; v < 2; ++v) {
+        if (tbl[v].addr_l != imsic_addr || tbl[v].addr_h != 0) {
+            printf("nvme-selftest: msix vec%d addr 0x%08x:0x%08x != imsic 0x%08x\n",
+                   v, tbl[v].addr_h, tbl[v].addr_l, imsic_addr);
+            return st_fail("msi-x table address not pointing at IMSIC");
+        }
+        if (tbl[v].ctrl & 1u) {
+            printf("nvme-selftest: msix vec%d is masked\n", v);
+            return st_fail("msi-x vector masked");
+        }
+    }
+    if (tbl[0].msg_data != g_nvme.admin_irq_no ||
+        tbl[1].msg_data != g_nvme.io_irq_no) {
+        printf("nvme-selftest: msix vec msg_data %u/%u != admin %u/io %u\n",
+               tbl[0].msg_data, tbl[1].msg_data,
+               g_nvme.admin_irq_no, g_nvme.io_irq_no);
+        return st_fail("msi-x table msg_data mismatch");
+    }
+    printf("nvme-selftest: msix config ok (pos 0x%x admin irq %u, io irq %u, table 0x%08x -> imsic 0x%08x)\n",
+           g_nvme.msix_pos, g_nvme.admin_irq_no, g_nvme.io_irq_no,
+           g_nvme.msix.tbl_addr, imsic_addr);
+
+    /* admin queue completion must raise vector 0 / admin irq only */
+    u32 admin_before = g_nvme.admin_irq_count;
+    u32 io_before = g_nvme.io_irq_count;
+    if (nvme_identify_ctrl((struct nvme_id_ctrl *)gs_test_buf)) {
+        return st_fail("admin command for msix check failed");
+    }
+    if (g_nvme.admin_irq_count <= admin_before) {
+        return st_fail("no interrupt on admin queue completion");
+    }
+    if (g_nvme.io_irq_count != io_before) {
+        return st_fail("admin completion hit the io vector");
+    }
+    printf("nvme-selftest: adminq irq ok (irq %u, admin count %u -> %u)\n",
+           g_nvme.admin_irq_no, admin_before, g_nvme.admin_irq_count);
+
+    /* I/O queue completion must raise vector 1 / io irq only */
+    admin_before = g_nvme.admin_irq_count;
+    io_before = g_nvme.io_irq_count;
+    if (nvme_flush(1)) {
+        return st_fail("io command for msix check failed");
+    }
+    if (g_nvme.io_irq_count <= io_before) {
+        return st_fail("no interrupt on io queue completion");
+    }
+    if (g_nvme.admin_irq_count != admin_before) {
+        return st_fail("io completion hit the admin vector");
+    }
+    printf("nvme-selftest: ioq irq ok (irq %u, io count %u -> %u)\n",
+           g_nvme.io_irq_no, io_before, g_nvme.io_irq_count);
+    return 0;
+}
+
 /* 7. negative argument checks */
 static int test_negative(void)
 {
@@ -317,6 +411,9 @@ int nvme_selftest(void)
         return -1;
     }
     if (test_flush()) {
+        return -1;
+    }
+    if (test_msix()) {
         return -1;
     }
     if (test_negative()) {

@@ -217,6 +217,7 @@ struct nvme_dev {
     int  present;
     int  io_ready;
     int  use_msix;
+    int  msix_active;
     u32  pci_base;
     u32  bar0;
     u32  msix_pos;
@@ -276,7 +277,11 @@ struct nvme_dev {
     u64  nvmcap_hi;
 
     u16  last_status;
-    u32  irq_count;
+    volatile u32 irq_count;         /* total (admin + io) */
+    volatile u32 admin_irq_count;
+    volatile u32 io_irq_count;
+    volatile u32 admin_irq_no;      /* MSI-X vector 0 irq number */
+    volatile u32 io_irq_no;         /* MSI-X vector 1 irq number */
 
     /* Last PRP setup recorded by nvme_fill_prp(), used by the self-test */
     u64  prp_last_prp1;
@@ -294,6 +299,8 @@ int  nvme_init(void);
 void nvme_shutdown(void);
 int  nvme_is_ready(void);
 int  nvme_irq_handler(int irq);
+int  nvme_admin_irq_handler(int irq);
+int  nvme_io_irq_handler(int irq);
 /* Print controller capabilities (CAP/CC/CSTS/Identify/supported commands) */
 void nvme_show_caps(void);
 

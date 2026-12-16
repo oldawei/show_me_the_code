@@ -53,6 +53,7 @@ https://github.com/oldawei/show_me_the_code
 | single-page PRP | 单页传输时 PRP2 必须为 0（由 `nvme_fill_prp()` 记录到 `g_nvme.prp_last_*` 供检查） |
 | queue wrap | 连续 98 条命令（> 队列深度 16 的三倍），验证 I/O SQ/CQ 回绕和 phase tag 翻转后数据仍正确 |
 | flush | 提交 Flush 命令并检查成功 |
+| msix | 检查 MSI-X 配置与投递：Admin 队列使用 vector 0（IRQ 128），I/O 队列使用 vector 1（IRQ 129），两个中断号不同；两个 table 项都指向 IMSIC（`0x24000000`）且未屏蔽，`msg_data` 分别等于各自的 IRQ；提交 Admin 命令（Identify）只使 `admin_irq_count` 递增、提交 I/O 命令（Flush）只使 `io_irq_count` 递增，互不串扰 |
 | negative checks | NULL 缓冲、非页对齐缓冲、nlb=0、越界 LBA 必须被驱动拒绝（不触碰设备） |
 
 QEMU 实测输出示例（位于 `nvme: controller ready` 之后）：
@@ -61,17 +62,35 @@ QEMU 实测输出示例（位于 `nvme: controller ready` 之后）：
 nvme-selftest: starting
 nvme-selftest: identity ok (1b36:1af4, 32768 LBAs x 512 B)
 nvme-selftest: single-block rw ok (lba 0, 512 bytes)
-nvme-selftest: 2-page rw ok (16 LBAs = 8192 bytes, prp2 0x8010b000)
+nvme-selftest: 2-page rw ok (16 LBAs = 8192 bytes, prp2 0x8010c000)
 nvme-selftest: 4-page rw ok (32 LBAs = 16384 bytes, prp2 list 0x80104000)
 nvme-selftest: prp usage ok (1 page -> prp2 clear, 2 pages -> prp2=page2, >2 pages -> prp list)
 nvme-selftest: queue wrap ok (98 commands > depth 16)
 nvme-selftest: flush ok
+nvme-selftest: msix config ok (pos 0x20040 admin irq 128, io irq 129, table 0x40002000 -> imsic 0x24000000)
+nvme-selftest: adminq irq ok (irq 128, admin count 5 -> 6)
+nvme-selftest: ioq irq ok (irq 129, io count 107 -> 108)
 nvme-selftest: negative checks ok
 nvme-selftest: all tests passed
 
 nvme cli ready, type 'help' for commands
 nvme>
 ```
+
+MSI-X 说明：
+
+- 驱动在 `nvme_probe()` 中调用 `pci_set_msix()`，请求 2 个 vector：vector 0 分配给
+  Admin 队列（`nvme_admin_irq_handler`，IRQ 128），vector 1 分配给 I/O 队列
+  （`nvme_io_irq_handler`，IRQ 129）；两个 table 项都指向 M-mode IMSIC
+  （`0x24000000`），`msg_data` 分别为 128 和 129；
+- Admin CQ 使用默认 vector 0，I/O CQ 在 Create I/O Completion Queue 中设置 `IV=1`；
+- 完成队列仍由主机轮询回收，中断处理函数只负责分别计数（`admin_irq_count` /
+  `io_irq_count`，总计数 `irq_count`）；
+- 自检要求 `use_msix` 为 1 且分配了两个不同中断号，否则报错；任何 vector 配置错误
+  或 adminq/ioq 完成未触发对应中断、或串到另一个 vector，都会使自检失败并阻止进入 CLI；
+- `nvme_shutdown()` 关闭 MSI-X 后，再次 `nvme_init()`（CLI `reset` 或重新初始化）
+  会重新调用 `nvme_msix_setup()` 并按原 IRQ 号恢复两个向量，`reset` 后
+  `caps`/`show-regs` 可见 `admin_irq=128 io_irq=129`。
 
 PRP 规则说明（NVMe 规范）：传输不超过 4 KiB 时只用 PRP1；跨 2 页时 PRP2 直接
 指向第二页；跨 3 页及以上时 PRP2 指向 PRP 列表页，列表第 0 项为第三页地址。

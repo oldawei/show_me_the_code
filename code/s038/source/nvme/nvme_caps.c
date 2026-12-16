@@ -261,10 +261,10 @@ void nvme_show_caps(void)
     u32 csts = *(volatile u32 *)(g_nvme.bar0 + NVME_REG_CSTS);
 
     printf("================ NVMe capabilities ================\n");
-    printf("PCI      : %04x:%04x at 0x%08x, BAR0 0x%08x, MSI-X %s (irq base %u)\n",
+    printf("PCI      : %04x:%04x at 0x%08x, BAR0 0x%08x, MSI-X %s (admin irq %u vec0, io irq %u vec1)\n",
            g_nvme.vid, g_nvme.ssvid, g_nvme.pci_base, g_nvme.bar0,
            g_nvme.use_msix ? "enabled" : "disabled",
-           g_nvme.msix.irq_base);
+           g_nvme.admin_irq_no, g_nvme.io_irq_no);
     printf("VS       : 0x%08x (%u.%u.%u)\n", vs,
            (vs >> 16) & 0xffff, (vs >> 8) & 0xff, vs & 0xff);
 

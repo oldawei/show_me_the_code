@@ -238,8 +238,10 @@ static int nvme_cmd_show_regs(int argc, char **argv)
            (aqa & 0xfff) + 1, ((aqa >> 16) & 0xfff) + 1);
     printf("ASQ      : 0x%08x%08x\n", asq_hi, asq_lo);
     printf("ACQ      : 0x%08x%08x\n", acq_hi, acq_lo);
-    printf("msix     : pos=0x%x irq_base=%u enabled=%d irq_count=%u\n",
-           g_nvme.msix_pos, g_nvme.msix.irq_base, g_nvme.use_msix,
+    printf("msix     : pos=0x%x enabled=%d admin_irq=%u (vec0, %u) io_irq=%u (vec1, %u) total=%u\n",
+           g_nvme.msix_pos, g_nvme.use_msix,
+           g_nvme.admin_irq_no, g_nvme.admin_irq_count,
+           g_nvme.io_irq_no, g_nvme.io_irq_count,
            g_nvme.irq_count);
     return 0;
 }

@@ -94,6 +94,8 @@ static int nvme_msix_setup(void)
     u32 pos = 0;
     if (nvme_find_msix_cap(g_nvme.pci_base, &pos) != 0) {
         printf("nvme: no msi-x capability, using polling only\n");
+        g_nvme.use_msix = 0;
+        g_nvme.msix_active = 0;
         return 0;
     }
 
@@ -101,19 +103,46 @@ static int nvme_msix_setup(void)
     if (g_nvme.msix.cap_pos == 0) {
         memset(&g_nvme.msix, 0, sizeof(g_nvme.msix));
     }
-    trap_handler_fn isr[1] = { nvme_irq_handler };
-    pci_set_msix(&g_nvme.msix, g_nvme.pci_base, pos, isr, 1);
+    /* Vector 0 = admin queue, vector 1 = I/O queue. pci_set_msix()
+     * allocates two consecutive IMSIC irq numbers from APLIC_MSIX0_IRQ. */
+    trap_handler_fn isr[2] = { nvme_admin_irq_handler, nvme_io_irq_handler };
+    pci_set_msix(&g_nvme.msix, g_nvme.pci_base, pos, isr, 2);
+    if (g_nvme.msix.irq_used >= 2) {
+        g_nvme.admin_irq_no = g_nvme.msix.irq_base;
+        g_nvme.io_irq_no = g_nvme.msix.irq_base + 1;
+    } else {
+        g_nvme.admin_irq_no = g_nvme.msix.irq_base;
+        g_nvme.io_irq_no = 0;
+    }
     /* pci_set_msix() allocates irq numbers internally and enables the
      * function; confirm the enable bit stuck. Completions are still reaped
-     * by polling, the interrupt handler only counts notifications. */
+     * by polling, the interrupt handlers only count notifications. */
     u16 ctrl = pci_config_read16(pos + 2);
-    g_nvme.use_msix = (ctrl & MSIX_ENABLE_BIT) ? 1 : 0;
+    g_nvme.use_msix = ((ctrl & MSIX_ENABLE_BIT) && g_nvme.msix.irq_used >= 2)
+                      ? 1 : 0;
+    g_nvme.msix_active = g_nvme.use_msix;
     return 0;
 }
 
 int nvme_irq_handler(int irq)
 {
     (void)irq;
+    g_nvme.irq_count++;
+    return 0;
+}
+
+int nvme_admin_irq_handler(int irq)
+{
+    (void)irq;
+    g_nvme.admin_irq_count++;
+    g_nvme.irq_count++;
+    return 0;
+}
+
+int nvme_io_irq_handler(int irq)
+{
+    (void)irq;
+    g_nvme.io_irq_count++;
     g_nvme.irq_count++;
     return 0;
 }
@@ -293,13 +322,15 @@ static int nvme_create_io_queues(void)
 {
     struct nvme_sqe sqe;
 
-    /* Create I/O completion queue 1 */
+    /* Create I/O completion queue 1.
+     * IV=1 binds the I/O CQ to MSI-X vector 1 (vector 0 is the admin queue),
+     * so admin and I/O completions raise distinct interrupt numbers. */
     memset(&sqe, 0, sizeof(sqe));
     sqe.opcode = NVME_ADM_CREATE_CQ;
     sqe.prp1 = (u64)(u32)gs_iocq_mem;
     sqe.cdw10 = ((u32)(NVME_IO_QUEUE_DEPTH - 1) << 16) | 1u;
-    /* PC=1, IEN=1, IV=0 */
-    sqe.cdw11 = (1u << 0) | (1u << 1) | (0u << 16);
+    /* PC=1, IEN=1, IV=1 */
+    sqe.cdw11 = (1u << 0) | (1u << 1) | (1u << 16);
     int rc = nvme_admin_submit(&sqe, NULL);
     if (rc) {
         printf("nvme: create io cq failed: %d (status 0x%04x)\n",
@@ -381,7 +412,7 @@ int nvme_init(void)
         if (rc) {
             return rc;
         }
-    } else if (g_nvme.msix_pos && g_nvme.msix.cap_pos == 0) {
+    } else if (g_nvme.msix_pos && !g_nvme.msix_active) {
         /* re-arm msi-x after a previous nvme_shutdown() */
         nvme_msix_setup();
     }
@@ -506,6 +537,8 @@ void nvme_shutdown(void)
 
     if (g_nvme.msix_pos) {
         pci_msix_close(&g_nvme.msix);
+        g_nvme.msix_active = 0;
+        g_nvme.use_msix = 0;
     }
     g_nvme.io_ready = 0;
 }
