@@ -60,6 +60,12 @@
 #define NVME_ADM_DEV_SELF_TEST  0x14
 #define NVME_ADM_NS_MGMT        0x15
 #define NVME_ADM_KEEP_ALIVE     0x18
+#define NVME_ADM_FORMAT_NVM     0x80
+
+/* Format NVM CDW10: LBAF bits 3:0, MSET bits 5:4, PI bits 8:5, SES 11:9 */
+#define NVME_FMT_FLBAS_MSET_SHIFT 4
+#define NVME_FMT_PI_SHIFT       5
+#define NVME_FMT_SES_SHIFT      9
 
 /* NVM I/O commands */
 #define NVME_IO_FLUSH           0x00
@@ -316,6 +322,7 @@ struct nvme_dev {
     u8   lbaf_idx;
     u8   lbads;
     u32  lba_size;
+    u8   lbaf_cap;      /* bitmask of supported LBA formats (lbads 9/12) */
     u64  nvmcap_lo;
     u64  nvmcap_hi;
 
@@ -360,8 +367,13 @@ int  nvme_identify_ns(u32 nsid, struct nvme_id_ns *id);
 int  nvme_get_log_page(u32 nsid, u32 log_id, u32 numd, void *buf);
 int  nvme_get_features(u32 fid, u32 sel, u32 *out);
 int  nvme_set_features(u32 fid, u32 cdw11, u32 *out);
+int  nvme_format_nvm(u32 nsid, u32 lbaf, u32 mset, u32 pi, u32 ses);
 int  nvme_admin_passthrough(const struct nvme_sqe *cmd, void *data,
                             u32 data_len, u32 *result);
+
+/* Format/lba helpers */
+u32  nvme_lba_size(void);
+int  nvme_lbaf_for_size(u32 bytes);
 
 /* I/O interface */
 int  nvme_read(u32 nsid, u64 lba, u32 nlb, void *buf);

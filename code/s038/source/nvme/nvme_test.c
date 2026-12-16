@@ -498,6 +498,149 @@ static int test_msix(void)
     return 0;
 }
 
+/*
+ * 6c. LBA format / 4K LBA tests.
+ *
+ * Verifies the active LBA size is legal (512..4096, power of two) and
+ * exercises both 512-byte and 4096-byte LBA formats using Format NVM:
+ *  - switch to the other format, re-identify and check the cached size
+ *  - 4K LBA boundaries: one 4K block is exactly one page (PRP2 must be
+ *    clear), two blocks span 2 pages (PRP2 = second page), and a write/
+ *    read round trip covers the whole namespace edge (last LBA).
+ *  - restore the original format so the CLI starts in the original state.
+ */
+static int format_and_verify(u32 lba_size, u8 seed)
+{
+    int lbaf = nvme_lbaf_for_size(lba_size);
+    if (lbaf < 0) {
+        printf("nvme-selftest: no lbaf for %u-byte LBA, skipped\n", lba_size);
+        return 0;
+    }
+    int rc = nvme_format_nvm(1, (u32)lbaf, 0, 0, 0);
+    if (rc) {
+        printf("nvme-selftest: format to %u-byte LBA failed rc=%d status=0x%04x (%s)\n",
+               lba_size, rc, g_nvme.last_status,
+               nvme_status_str(g_nvme.last_status));
+        return st_fail("format nvm");
+    }
+    if (g_nvme.lba_size != lba_size || g_nvme.lbads != 9 + (lba_size == 4096 ? 3 : 0)) {
+        printf("nvme-selftest: after format lba_size=%u lbads=%u\n",
+               g_nvme.lba_size, g_nvme.lbads);
+        return st_fail("lba size after format");
+    }
+    if (g_nvme.nsze == 0) {
+        return st_fail("zero namespace size after format");
+    }
+
+    /* single block write/read: in 4K mode exactly one page (PRP2 clear) */
+    fill_pattern(gs_test_buf, lba_size, seed);
+    memset(gs_test_buf2, 0, lba_size);
+    if (nvme_write(1, 0, 1, gs_test_buf)) {
+        return st_fail("lba rw single block write");
+    }
+    if (check_prp((u32)gs_test_buf, lba_size)) {
+        return st_fail("lba single block write prp");
+    }
+    if (nvme_read(1, 0, 1, gs_test_buf2)) {
+        return st_fail("lba rw single block read");
+    }
+    if (verify_pattern(gs_test_buf2, lba_size, seed)) {
+        return st_fail("lba rw single block data mismatch");
+    }
+    if (check_prp((u32)gs_test_buf2, lba_size)) {
+        return st_fail("lba single block read prp");
+    }
+    if (lba_size == 4096) {
+        /* 4K block == one page: check prp check saw only one page */
+        if (g_nvme.prp_last_pages != 1 || g_nvme.prp_last_prp2 != 0) {
+            return st_fail("4K single block prp2 not clear");
+        }
+    }
+
+    /* multi-block spanning 2 pages (2 blocks in 4K, 16 blocks in 512) */
+    {
+        u32 nlb = (2u * lba_size >= 8192u) ? 2u : (8192u / lba_size);
+        if (nlb * lba_size > sizeof(gs_test_buf)) {
+            nlb = sizeof(gs_test_buf) / lba_size;
+        }
+        u32 len = nlb * lba_size;
+        u32 lba = 2;
+        if (lba + nlb > g_nvme.nsze) {
+            lba = 0;
+        }
+        fill_pattern(gs_test_buf, len, (u8)(seed + 1));
+        memset(gs_test_buf2, 0, len);
+        if (nvme_write(1, lba, nlb, gs_test_buf) ||
+            nvme_read(1, lba, nlb, gs_test_buf2)) {
+            return st_fail("lba rw multi block");
+        }
+        if (verify_pattern(gs_test_buf2, len, (u8)(seed + 1))) {
+            return st_fail("lba rw multi block data mismatch");
+        }
+        if (lba_size == 4096 && nlb == 2) {
+            if (g_nvme.prp_last_pages != 2 ||
+                g_nvme.prp_last_prp2 != (u64)(u32)gs_test_buf2 + 4096u) {
+                return st_fail("4K 2-block prp2 != second page");
+            }
+        }
+    }
+
+    /* namespace edge: write/read the last block */
+    {
+        u64 last = g_nvme.nsze - 1;
+        fill_pattern(gs_test_buf, lba_size, (u8)(seed + 2));
+        memset(gs_test_buf2, 0, lba_size);
+        if (nvme_write(1, last, 1, gs_test_buf) ||
+            nvme_read(1, last, 1, gs_test_buf2)) {
+            return st_fail("lba rw last block");
+        }
+        if (verify_pattern(gs_test_buf2, lba_size, (u8)(seed + 2))) {
+            return st_fail("lba last block data mismatch");
+        }
+        /* one past the end must be rejected before touching the device */
+        if (nvme_read(1, g_nvme.nsze, 1, gs_test_buf) == 0 ||
+            nvme_write(1, g_nvme.nsze, 1, gs_test_buf) == 0) {
+            return st_fail("lba out-of-range accepted after format");
+        }
+    }
+    printf("nvme-selftest: %u-byte LBA rw ok (%llu blocks)\n",
+           lba_size, (u64)g_nvme.nsze);
+    return 0;
+}
+
+static int test_lba_formats(void)
+{
+    u32 orig = g_nvme.lba_size;
+    if (orig != 512 && orig != 1024 && orig != 2048 && orig != 4096) {
+        return st_fail("unsupported active LBA size");
+    }
+    if ((g_nvme.lbaf_cap & 0x3) != 0x3) {
+        printf("nvme-selftest: namespace offers lbas 0x%x, 512/4096 switch skipped\n",
+               g_nvme.lbaf_cap);
+        if (format_and_verify(orig, 0x60)) {
+            return -1;
+        }
+        return 0;
+    }
+
+    /* switch to the other format, verify, then restore the original */
+    u32 other = (orig == 4096) ? 512 : 4096;
+    if (format_and_verify(other, 0x60)) {
+        /* try to restore before failing */
+        int lbaf = nvme_lbaf_for_size(orig);
+        if (lbaf >= 0) {
+            (void)nvme_format_nvm(1, (u32)lbaf, 0, 0, 0);
+        }
+        return -1;
+    }
+    if (format_and_verify(orig, 0x70)) {
+        return -1;
+    }
+    printf("nvme-selftest: lba format switch ok (512 <-> 4096, restored %u)\n",
+           g_nvme.lba_size);
+    return 0;
+}
+
 /* 7. negative argument checks */
 static int test_negative(void)
 {
@@ -550,6 +693,9 @@ int nvme_selftest(void)
         return -1;
     }
     if (test_msix()) {
+        return -1;
+    }
+    if (test_lba_formats()) {
         return -1;
     }
     if (test_negative()) {

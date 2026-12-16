@@ -2,6 +2,7 @@
 # Launch QEMU with an NVMe device and feed a command script to the firmware's
 # UART CLI, capturing the serial console in build/run.log.
 # Usage: ./run_test.sh [command file] [run seconds]
+# Set LBA4K=1 to expose 4 KiB logical/physical block size on the device.
 set -u
 export PATH="/d/apps/xpack-riscv-none-elf-gcc-12.2.0-3/bin:/d/apps/Build-Tools/2.11-20180428-1604/bin:/d/apps/xpack-qemu-riscv-9.2.4-1/bin:$PATH"
 cd "$(dirname "$0")"
@@ -10,6 +11,11 @@ IN=${1:-tests/cmd.txt}
 RUN=${2:-25}
 IMG=build/nvme.img
 OUT=build/run.log
+if [ "${LBA4K:-0}" = "1" ]; then
+  LBA_OPT=",logical_block_size=4096,physical_block_size=4096"
+else
+  LBA_OPT=""
+fi
 
 mkdir -p build
 if [ ! -f "$IMG" ]; then
@@ -28,7 +34,7 @@ qemu-system-riscv32 -name s038-run_test \
   -nographic -smp 1 \
   -chardev stdio,id=con,mux=on -serial chardev:con -monitor none \
   -drive if=none,id=nvme0,file="$IMG",format=raw \
-  -device nvme,drive=nvme0,serial=deadbeef,bus=pcie.0,addr=4 \
+  -device nvme,drive=nvme0,serial=deadbeef,bus=pcie.0,addr=4${LBA_OPT} \
   -bios build/demo.bin > "$OUT" 2>&1 &
 JOB=$!
 

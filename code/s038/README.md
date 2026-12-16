@@ -56,6 +56,7 @@ https://github.com/oldawei/show_me_the_code
 | flush | 提交 Flush 命令并检查成功 |
 | msix | 检查 MSI-X 配置与投递：Admin 队列使用 vector 0（IRQ 128），I/O 队列使用 vector 1（IRQ 129），两个中断号不同；两个 table 项都指向 IMSIC（`0x24000000`）且未屏蔽，`msg_data` 分别等于各自的 IRQ；提交 Admin 命令（Identify）只使 `admin_irq_count` 递增、提交 I/O 命令（Flush）只使 `io_irq_count` 递增，互不串扰 |
 | negative checks | NULL 缓冲、非页对齐缓冲、nlb=0、越界 LBA 必须被驱动拒绝（不触碰设备） |
+| lba format / 4K LBA | 通过 Format NVM 在 512 与 4096 字节 LBA 之间切换（双向）；每次切换后重新 Identify 并校验缓存 LBA 大小与 `lbads`；执行单块读写（4K 时校验单块正好 1 页、PRP2 清零）、2 页多块读写（4K 时 2 块，校验 PRP2 指向第二页）、命名空间最后一块读写，以及越界 LBA 拒绝；最后恢复原始 LBA 格式 |
 
 QEMU 实测输出示例（位于 `nvme: controller ready` 之后）：
 
@@ -74,6 +75,9 @@ nvme-selftest: flush ok
 nvme-selftest: msix config ok (pos 0x20040 admin irq 128, io irq 129, table 0x40002000 -> imsic 0x24000000)
 nvme-selftest: adminq irq ok (irq 128, admin count 5 -> 6)
 nvme-selftest: ioq irq ok (irq 129, io count 107 -> 108)
+nvme-selftest: 4096-byte LBA rw ok (4096 blocks)
+nvme-selftest: 512-byte LBA rw ok (32768 blocks)
+nvme-selftest: lba format switch ok (512 <-> 4096, restored 512)
 nvme-selftest: negative checks ok
 nvme-selftest: all tests passed
 
@@ -98,6 +102,31 @@ MSI-X 说明：
 
 PRP 规则说明（NVMe 规范）：传输不超过 4 KiB 时只用 PRP1；跨 2 页时 PRP2 直接
 指向第二页；跨 3 页及以上时 PRP2 指向 PRP 列表页，列表第 0 项为第三页地址。
+
+4K LBA 支持说明：
+
+- 驱动不再假定 512 字节扇区：`nvme_cache_ns()` 按 Identify Namespace 的 `flbas`
+  选中 LBA Format，`lbads` 换算为 `lba_size`（支持 512/1K/2K/4K；`lbads` 不在
+  9..12 时回退 512 并打印提示），同时记录可用格式位图 `lbaf_cap`（bit0=512，bit1=4096）；
+- `nvme_read()` / `nvme_write()` 按 `lba_size` 计算字节数并对 32 位长度做溢出保护；
+- CLI 的 `read`/`write` 块数上限按当前 LBA 大小动态计算（64 KiB / `lba_size`），
+  在 4K LBA 下最多 16 块，不会越界 `gs_io_buf`；
+- 新增 Admin 命令 `nvme_format_nvm()`（Format NVM，opcode 0x80）与 CLI 命令
+  `format <lba_size> [ses]`：按目标字节数找到对应 `lbaf`（`nvme_lbaf_for_size()`），
+  下发 Format NVM，成功后重新 Identify 刷新 `lba_size`/`lbads`/`nsze`，随后
+  `read`/`write` 立即按新 LBA 大小工作；
+- QEMU 实测：默认设备（512B LBA）可在自检和 CLI 中切换到 4096B 并切回；以
+  `logical_block_size=4096,physical_block_size=4096` 启动时自检同样通过（4096 块 × 4 KiB）。
+
+QEMU 以 4K LBA 启动示例：
+
+```sh
+make qemu LBA4K=1          # 或在 run_test.sh 中设置 LBA4K=1
+LBA4K=1 ./run_test.sh tests/cmd.txt 30
+```
+
+等价于给 `-device nvme,...` 追加 `,logical_block_size=4096,physical_block_size=4096`。
+CLI 中可随时用 `format 4096` / `format 512` 切换当前命名空间的 LBA 格式（会擦除数据）。
 
 SGL 支持说明（I/O 队列）：
 
@@ -138,10 +167,11 @@ NVMe 具体命令在 `source/nvme/nvme_cli.c` 中注册。支持命令名补全�
 | `get-log <id> [numd] [nsid]` | Get Log Page 并转储十六进制 |
 | `smart-log` | SMART / Health 日志（温度、数据单元、上电时间等） |
 | `error-log [n]` | 错误日志 |
-| `read <lba> [nlb]` | 读取逻辑块（LBA 以当前 LBA 大小为单位，最多 128 块） |
+| `read <lba> [nlb]` | 读取逻辑块（LBA 以当前 LBA 大小为单位，最多 64KiB/lba_size 块） |
 | `write <lba> [nlb] [pattern]` | 写入逻辑块，数据为 pattern+i 的递增字节 |
 | `flush [nsid]` | Flush 命令 |
 | `sgl [off\|single\|segment]` | 查看或切换 I/O 队列数据指针模式：PRP 或 SGL（不支持 SGL 时提示失败） |
+| `format <lba_size> [ses]` | Format NVM 切换命名空间 LBA 格式（512/4096 等，需命名空间支持） |
 | `admin-passthru <op> [nsid] [cdw10..15] [data_len]` | 通用 Admin 命令 |
 | `io-passthru <op> <nsid> <lba> [nlb] [data_len]` | 通用 NVM I/O 命令 |
 | `reset` | 正常关机后重新初始化控制器 |

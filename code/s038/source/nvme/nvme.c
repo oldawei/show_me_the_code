@@ -536,6 +536,14 @@ static void nvme_cache_ctrl(const struct nvme_id_ctrl *id)
     g_nvme.sgls = id->sgls;
 }
 
+static u32 nvme_lbads_to_size(u8 lbads)
+{
+    if (lbads < 9 || lbads > 12) {
+        return 0;       /* only 512/1K/2K/4K LBA sizes are supported */
+    }
+    return 1u << lbads;
+}
+
 static void nvme_cache_ns(const struct nvme_id_ns *id)
 {
     g_nvme.nsze = id->nsze;
@@ -548,7 +556,47 @@ static void nvme_cache_ns(const struct nvme_id_ns *id)
         g_nvme.lbaf_idx = 0;
     }
     g_nvme.lbads = id->lbaf[g_nvme.lbaf_idx].lbads;
-    g_nvme.lba_size = (g_nvme.lbads <= 16) ? (1u << g_nvme.lbads) : 512u;
+    g_nvme.lba_size = nvme_lbads_to_size(g_nvme.lbads);
+    if (g_nvme.lba_size == 0) {
+        printf("nvme: unsupported active lbads %u, falling back to 512\n",
+               g_nvme.lbads);
+        g_nvme.lbads = 9;
+        g_nvme.lba_size = 512;
+    }
+    /* record which LBA formats we can use (512 and 4096) */
+    g_nvme.lbaf_cap = 0;
+    for (u32 i = 0; i <= id->nlbaf && i < 16; ++i) {
+        u32 sz = nvme_lbads_to_size(id->lbaf[i].lbads);
+        if (sz == 512) {
+            g_nvme.lbaf_cap |= 1u << 0;
+        } else if (sz == 4096) {
+            g_nvme.lbaf_cap |= 1u << 1;
+        }
+    }
+}
+
+u32 nvme_lba_size(void)
+{
+    return g_nvme.lba_size;
+}
+
+/*
+ * Return the LBA format index whose lbads gives the requested block size,
+ * or -1 if the namespace does not offer it. Reads the namespace identify
+ * fresh so it works after a Format NVM.
+ */
+int nvme_lbaf_for_size(u32 bytes)
+{
+    static struct nvme_id_ns ns __attribute__((aligned(4096)));
+    if (nvme_identify_ns(1, &ns) != NVME_OK) {
+        return -1;
+    }
+    for (u32 i = 0; i <= ns.nlbaf && i < 16; ++i) {
+        if ((1u << ns.lbaf[i].lbads) == bytes) {
+            return (int)i;
+        }
+    }
+    return -1;
 }
 
 int nvme_init(void)
@@ -754,6 +802,34 @@ int nvme_set_features(u32 fid, u32 cdw11, u32 *out)
     return nvme_admin_submit(&sqe, out);
 }
 
+/*
+ * Format NVM (admin opcode 0x80). lbaf selects the LBA format index,
+ * mset the metadata setting, pi protection information and ses secure
+ * erase setting (CDW10). On success the namespace identify cache is
+ * refreshed so nvme_read/write use the new LBA size immediately.
+ */
+int nvme_format_nvm(u32 nsid, u32 lbaf, u32 mset, u32 pi, u32 ses)
+{
+    struct nvme_sqe sqe;
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = NVME_ADM_FORMAT_NVM;
+    sqe.nsid = nsid;
+    sqe.cdw10 = (lbaf & 0xfu) |
+                ((mset & 0x3u) << NVME_FMT_FLBAS_MSET_SHIFT) |
+                ((pi & 0x7u) << NVME_FMT_PI_SHIFT) |
+                ((ses & 0x7u) << NVME_FMT_SES_SHIFT);
+    int rc = nvme_admin_submit(&sqe, NULL);
+    if (rc) {
+        return rc;
+    }
+    static struct nvme_id_ns id_ns __attribute__((aligned(4096)));
+    memset(&id_ns, 0, sizeof(id_ns));
+    if (nvme_identify_ns(nsid, &id_ns) == NVME_OK) {
+        nvme_cache_ns(&id_ns);
+    }
+    return NVME_OK;
+}
+
 int nvme_admin_passthrough(const struct nvme_sqe *cmd, void *data,
                            u32 data_len, u32 *result)
 {
@@ -775,7 +851,14 @@ int nvme_read(u32 nsid, u64 lba, u32 nlb, void *buf)
     if (buf == NULL || nlb == 0 || ((u32)buf & 0xfff) != 0) {
         return NVME_E_BAD_ARG;
     }
-    u32 len = nlb * g_nvme.lba_size;
+    if (g_nvme.lba_size == 0) {
+        return NVME_E_NOT_RDY;
+    }
+    u64 len64 = (u64)nlb * g_nvme.lba_size;
+    if (len64 > 0xffffffffu) {
+        return NVME_E_BAD_ARG;
+    }
+    u32 len = (u32)len64;
     if (lba + nlb > g_nvme.nsze) {
         return NVME_E_BAD_ARG;
     }
@@ -797,7 +880,14 @@ int nvme_write(u32 nsid, u64 lba, u32 nlb, const void *buf)
     if (buf == NULL || nlb == 0 || ((u32)buf & 0xfff) != 0) {
         return NVME_E_BAD_ARG;
     }
-    u32 len = nlb * g_nvme.lba_size;
+    if (g_nvme.lba_size == 0) {
+        return NVME_E_NOT_RDY;
+    }
+    u64 len64 = (u64)nlb * g_nvme.lba_size;
+    if (len64 > 0xffffffffu) {
+        return NVME_E_BAD_ARG;
+    }
+    u32 len = (u32)len64;
     if (lba + nlb > g_nvme.nsze) {
         return NVME_E_BAD_ARG;
     }

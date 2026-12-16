@@ -12,6 +12,13 @@ else
 DD			= dd
 endif
 
+# LBA4K=1 adds 4 KiB logical/physical block size to the nvme device
+ifeq ($(LBA4K),1)
+NVME_LBA_OPT = ,logical_block_size=4096,physical_block_size=4096
+else
+NVME_LBA_OPT =
+endif
+
 # 	32b only
 ABI = -mabi=ilp32 -march=rv32imac_zicsr_zifencei
 
@@ -70,7 +77,7 @@ qemu: ${BIN_NAME}.elf $(BUILD_DIR)/nvme.img
 	exec qemu-system-riscv32 -nographic -machine virt,aclint=on,aia=aplic-imsic -net none \
   		-chardev stdio,id=con,mux=on -serial chardev:con -monitor chardev:con -smp 1 \
   		-drive if=none,id=nvme0,file=$(BUILD_DIR)/nvme.img,format=raw \
-  		-device nvme,drive=nvme0,serial=deadbeef,bus=pcie.0,addr=4 \
+  		-device nvme,drive=nvme0,serial=deadbeef,bus=pcie.0,addr=4$(NVME_LBA_OPT) \
   		-bios ${BIN_NAME}.bin
 
 ${BIN_NAME}.elf: $(OBJS) qemu.lds Makefile

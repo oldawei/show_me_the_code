@@ -6,7 +6,25 @@
 #include "nvme.h"
 
 #define NVME_CLI_IO_MAX   (64u * 1024u)
-#define NVME_CLI_MAX_LBA  (NVME_CLI_IO_MAX / 512u)
+
+/* max blocks that fit in the CLI I/O buffer for the active LBA size */
+static u32 cli_max_lba(void)
+{
+    if (g_nvme.lba_size == 0) {
+        return 0;
+    }
+    return NVME_CLI_IO_MAX / g_nvme.lba_size;
+}
+
+/* convert a block count to bytes for the active LBA size, 0 if too large */
+static u32 cli_io_bytes(u64 nlb)
+{
+    u64 bytes = nlb * (u64)g_nvme.lba_size;
+    if (bytes > NVME_CLI_IO_MAX) {
+        return 0;
+    }
+    return (u32)bytes;
+}
 
 static u8 gs_id_buf[4096] __attribute__((aligned(4096)));
 static u8 gs_io_buf[NVME_CLI_IO_MAX] __attribute__((aligned(4096)));
@@ -491,8 +509,9 @@ static int nvme_cmd_read(int argc, char **argv)
         printf("usage: read <lba> [nlb]\n");
         return -1;
     }
-    if (nlb == 0 || nlb > NVME_CLI_MAX_LBA) {
-        printf("read: nlb out of range (max %u)\n", (u32)NVME_CLI_MAX_LBA);
+    if (nlb == 0 || nlb > cli_max_lba()) {
+        printf("read: nlb out of range (max %u for %u-byte LBA)\n",
+               cli_max_lba(), g_nvme.lba_size);
         return -1;
     }
     if (lba + nlb > g_nvme.nsze) {
@@ -500,16 +519,16 @@ static int nvme_cmd_read(int argc, char **argv)
                lba, nlb, (u64)g_nvme.nsze);
         return -1;
     }
-    memset(gs_io_buf, 0, nlb * g_nvme.lba_size);
+    u32 bytes = cli_io_bytes(nlb);
+    memset(gs_io_buf, 0, bytes);
     int rc = nvme_read(1, lba, (u32)nlb, gs_io_buf);
     if (rc) {
         printf("read: failed rc=%d status=0x%04x (%s)\n",
                rc, g_nvme.last_status, nvme_status_str(g_nvme.last_status));
         return -1;
     }
-    printf("read: [lba %llu, nlb %llu, %u bytes]\n",
-           lba, nlb, (u32)(nlb * g_nvme.lba_size));
-    hexdump(gs_io_buf, (u32)(nlb * g_nvme.lba_size), 64);
+    printf("read: [lba %llu, nlb %llu, %u bytes]\n", lba, nlb, bytes);
+    hexdump(gs_io_buf, bytes, 64);
     return 0;
 }
 
@@ -522,8 +541,9 @@ static int nvme_cmd_write(int argc, char **argv)
         printf("usage: write <lba> [nlb] [pattern]\n");
         return -1;
     }
-    if (nlb == 0 || nlb > NVME_CLI_MAX_LBA) {
-        printf("write: nlb out of range (max %u)\n", (u32)NVME_CLI_MAX_LBA);
+    if (nlb == 0 || nlb > cli_max_lba()) {
+        printf("write: nlb out of range (max %u for %u-byte LBA)\n",
+               cli_max_lba(), g_nvme.lba_size);
         return -1;
     }
     if (lba + nlb > g_nvme.nsze) {
@@ -531,7 +551,7 @@ static int nvme_cmd_write(int argc, char **argv)
                lba, nlb, (u64)g_nvme.nsze);
         return -1;
     }
-    u32 bytes = (u32)(nlb * g_nvme.lba_size);
+    u32 bytes = cli_io_bytes(nlb);
     for (u32 i = 0; i < bytes; ++i) {
         gs_io_buf[i] = (u8)(pattern + i);
     }
@@ -653,6 +673,46 @@ static int nvme_cmd_reset(int argc, char **argv)
     return 0;
 }
 
+static int nvme_cmd_format(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("usage: format <lba_size> [ses]\n");
+        printf("  lba_size: 512 or 4096 (must be a format offered by the namespace)\n");
+        printf("  ses     : 0=no secure erase, 1=user data erase, 2=crypto erase\n");
+        return -1;
+    }
+    u64 lbs, ses = 0;
+    if (parse_u64(argv[1], &lbs) != 0 ||
+        (argc > 2 && parse_u64(argv[2], &ses) != 0)) {
+        printf("format: invalid argument\n");
+        return -1;
+    }
+    if (lbs != 512 && lbs != 1024 && lbs != 2048 && lbs != 4096) {
+        printf("format: unsupported lba_size %llu\n", lbs);
+        return -1;
+    }
+    if (ses > 2) {
+        printf("format: invalid ses %llu\n", ses);
+        return -1;
+    }
+    int lbaf = nvme_lbaf_for_size((u32)lbs);
+    if (lbaf < 0) {
+        printf("format: namespace offers no %u-byte LBA format\n", (u32)lbs);
+        return -1;
+    }
+    printf("format: nsid 1 lbaf %d (%u-byte LBA), ses %llu ...\n",
+           lbaf, (u32)lbs, ses);
+    int rc = nvme_format_nvm(1, (u32)lbaf, 0, 0, (u32)ses);
+    if (rc) {
+        printf("format: failed rc=%d status=0x%04x (%s)\n",
+               rc, g_nvme.last_status, nvme_status_str(g_nvme.last_status));
+        return -1;
+    }
+    printf("format: done, active LBA size is now %u bytes\n",
+           g_nvme.lba_size);
+    return 0;
+}
+
 static int nvme_cmd_sgl(int argc, char **argv)
 {
     if (argc < 2) {
@@ -723,6 +783,8 @@ static const struct cli_command gs_nvme_cli_cmds[] = {
     { "flush",         "flush [nsid]", nvme_cmd_flush },
     { "sgl",           "sgl [off|single|segment] show or select I/O SGL mode",
                         nvme_cmd_sgl },
+    { "format",        "format <lba_size> [ses] format namespace (512/4096 LBA)",
+                        nvme_cmd_format },
     { "admin-passthru","admin-passthru <opcode> [nsid] [cdw10..15] [data_len]",
                         nvme_cmd_admin_passthru },
     { "io-passthru",   "io-passthru <opcode> <nsid> <lba> [nlb] [data_len]",
