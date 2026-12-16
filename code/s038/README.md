@@ -54,6 +54,7 @@ https://github.com/oldawei/show_me_the_code
 | SGL | 要求控制器 Identify SGLS bit0 置位（QEMU 为 1，不支持时打印 skipped）；依次测试：single 模式（8 KiB，SQE 的 PSDT=SGL、SGL1 为单个 Data Block 描述符覆盖整段）、segment 模式（16 KiB，SGL1 为 Last Segment 指向页对齐段页，段页内每 4 KiB 一个 Data Block 描述符）写读往返并校验数据及 SGL 描述符内容；最后恢复 PRP 模式 |
 | queue wrap | 连续 98 条命令（> 队列深度 16 的三倍），验证 I/O SQ/CQ 回绕和 phase tag 翻转后数据仍正确 |
 | flush | 提交 Flush 命令并检查成功 |
+| write-zeroes / dsm | 控制器 ONCS bit3/bit2 不支持时打印 skipped；Write Zeroes 写入 4 块后清零中间 2 块，校验被清零块读回为零、范围外前后块数据不变，并测试 DEAC=1 变体及非法参数；DSM/deallocate 写入 4 块后以 2 个 range 下发 deallocate（AD=1），校验相邻未被释放的块数据不变（规范中 deallocate 为建议性操作，后端可能保留旧数据或返回零，不强制要求清零），再测试单块 `nvme_deallocate()` 封装及非法参数 |
 | msix | 检查 MSI-X 配置与投递：Admin 队列使用 vector 0（IRQ 128），I/O 队列使用 vector 1（IRQ 129），两个中断号不同；两个 table 项都指向 IMSIC（`0x24000000`）且未屏蔽，`msg_data` 分别等于各自的 IRQ；提交 Admin 命令（Identify）只使 `admin_irq_count` 递增、提交 I/O 命令（Flush）只使 `io_irq_count` 递增，互不串扰 |
 | negative checks | NULL 缓冲、非页对齐缓冲、nlb=0、越界 LBA 必须被驱动拒绝（不触碰设备） |
 | lba format / 4K LBA | 通过 Format NVM 在 512 与 4096 字节 LBA 之间切换（双向）；每次切换后重新 Identify 并校验缓存 LBA 大小与 `lbads`；执行单块读写（4K 时校验单块正好 1 页、PRP2 清零）、2 页多块读写（4K 时 2 块，校验 PRP2 指向第二页）、命名空间最后一块读写，以及越界 LBA 拒绝；最后恢复原始 LBA 格式 |
@@ -72,6 +73,8 @@ nvme-selftest: sgl segment rw ok (16384 bytes, 4 segment descs)
 nvme-selftest: sgl usage ok (single -> SGL1 data block, segment -> last segment + per-page data blocks)
 nvme-selftest: queue wrap ok (98 commands > depth 16)
 nvme-selftest: flush ok
+nvme-selftest: write-zeroes ok (4 blocks, deac variant, bounds checked)
+nvme-selftest: dsm/deallocate ok (2 ranges + 1-block wrapper, backend kept data (advisory), bounds checked)
 nvme-selftest: msix config ok (pos 0x20040 admin irq 128, io irq 129, table 0x40002000 -> imsic 0x24000000)
 nvme-selftest: adminq irq ok (irq 128, admin count 5 -> 6)
 nvme-selftest: ioq irq ok (irq 129, io count 107 -> 108)
@@ -170,6 +173,8 @@ NVMe 具体命令在 `source/nvme/nvme_cli.c` 中注册。支持命令名补全�
 | `read <lba> [nlb]` | 读取逻辑块（LBA 以当前 LBA 大小为单位，最多 64KiB/lba_size 块） |
 | `write <lba> [nlb] [pattern]` | 写入逻辑块，数据为 pattern+i 的递增字节 |
 | `flush [nsid]` | Flush 命令 |
+| `write-zeroes <lba> [nlb] [deac]` | Write Zeroes（0x08）将指定范围清零，deac=1 时请求同时释放（DEAC）；需控制器 ONCS bit3 支持 |
+| `dsm <lba> <nlb> [idr] [idw] [ad]` | Dataset Management（0x09）：对指定范围下发 DSM 属性（默认 AD=1 即 deallocate）；需 ONCS bit2 支持 |
 | `sgl [off\|single\|segment]` | 查看或切换 I/O 队列数据指针模式：PRP 或 SGL（不支持 SGL 时提示失败） |
 | `format <lba_size> [ses]` | Format NVM 切换命名空间 LBA 格式（512/4096 等，需命名空间支持） |
 | `admin-passthru <op> [nsid] [cdw10..15] [data_len]` | 通用 Admin 命令 |

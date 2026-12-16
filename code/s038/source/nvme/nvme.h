@@ -74,6 +74,37 @@
 #define NVME_IO_WRITE_ZEROES    0x08
 #define NVME_IO_DATASET_MGMT    0x09
 
+/* Write Zeroes CDW12: NLB (0-based) bits 15:0, DEAC bits 26:25, FUA 30, LR 31 */
+#define NVME_WZ_NLB_MASK        (0xffffu << 0)
+#define NVME_WZ_DEAC_SHIFT      25
+#define NVME_WZ_FUA             (1u << 30)
+#define NVME_WZ_LR              (1u << 31)
+
+/* Dataset Management CDW11: IDR bit0, IDW bit1, AD bit2, ranges in CDW10[7:0] */
+#define NVME_DSM_IDR            (1u << 0)
+#define NVME_DSM_IDW            (1u << 1)
+#define NVME_DSM_AD             (1u << 2)
+
+/* Dataset Management range entry (16 bytes, in the data buffer) */
+struct nvme_dsm_range {
+    u32 context_attrs;
+    u32 nlb;                /* 0-based length in logical blocks */
+    u64 slba;               /* starting LBA */
+} __attribute__((packed));
+
+/* ONCS feature bits (Identify Controller) */
+#define NVME_ONCS_COMPARE           (1u << 0)
+#define NVME_ONCS_WRITE_UNCOR       (1u << 1)
+#define NVME_ONCS_DSM               (1u << 2)
+#define NVME_ONCS_WRITE_ZEROES      (1u << 3)
+#define NVME_ONCS_SAVE_SELECT       (1u << 4)
+#define NVME_ONCS_RESERVATIONS      (1u << 5)
+#define NVME_ONCS_TIMESTAMP         (1u << 6)
+#define NVME_ONCS_VERIFY            (1u << 7)
+
+/* Identify Controller VWC bit0: volatile write cache present */
+#define NVME_VWC_PRESENT            (1u << 0)
+
 /* SQE byte 1 (flags): PSDT bits 7:6 select PRP vs SGL data pointer */
 #define NVME_SQE_PSDT_MASK      (3u << 6)
 #define NVME_SQE_PSDT_PRP       (0u << 6)
@@ -379,6 +410,16 @@ int  nvme_lbaf_for_size(u32 bytes);
 int  nvme_read(u32 nsid, u64 lba, u32 nlb, void *buf);
 int  nvme_write(u32 nsid, u64 lba, u32 nlb, const void *buf);
 int  nvme_flush(u32 nsid);
+/* Write Zeroes: zero nlb logical blocks starting at lba; deac=1 deallocates */
+int  nvme_write_zeroes(u32 nsid, u64 lba, u32 nlb, int deac);
+/* Dataset Management / deallocate: ranges of (slba, nlb) */
+int  nvme_dataset_mgmt(u32 nsid, const struct nvme_dsm_range *ranges,
+                       u32 nranges, int deallocate, int idr, int idw, int ad);
+int  nvme_deallocate(u32 nsid, u64 lba, u32 nlb);
+/* Capability helpers for the above commands (from ONCS / VWC) */
+int  nvme_write_zeroes_supported(void);
+int  nvme_dsm_supported(void);
+int  nvme_write_cache_present(void);
 int  nvme_io_passthrough(u32 nsid, u8 opcode, u64 lba, u16 nlb,
                          void *data, u32 data_len, u32 *result);
 

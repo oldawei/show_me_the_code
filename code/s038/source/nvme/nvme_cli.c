@@ -472,6 +472,85 @@ static int nvme_cmd_error_log(int argc, char **argv)
     return 0;
 }
 
+static int nvme_cmd_write_zeroes(int argc, char **argv)
+{
+    u64 lba, nlb = 1, deac = 0;
+    if (argc < 2 || parse_u64(argv[1], &lba) != 0 ||
+        (argc > 2 && parse_u64(argv[2], &nlb) != 0) ||
+        (argc > 3 && parse_u64(argv[3], &deac) != 0)) {
+        printf("usage: write-zeroes <lba> [nlb] [deac]\n");
+        return -1;
+    }
+    if (nlb == 0 || nlb > 0x10000u) {
+        printf("write-zeroes: nlb out of range\n");
+        return -1;
+    }
+    if (lba + nlb > g_nvme.nsze) {
+        printf("write-zeroes: LBA %llu+%llu beyond namespace size %llu\n",
+               lba, nlb, (u64)g_nvme.nsze);
+        return -1;
+    }
+    if (!nvme_write_zeroes_supported()) {
+        printf("write-zeroes: not supported by controller (oncs=0x%04x)\n",
+               g_nvme.oncs);
+        return -1;
+    }
+    int rc = nvme_write_zeroes(1, lba, (u32)nlb, deac != 0);
+    if (rc) {
+        printf("write-zeroes: failed rc=%d status=0x%04x (%s)\n",
+               rc, g_nvme.last_status, nvme_status_str(g_nvme.last_status));
+        return -1;
+    }
+    printf("write-zeroes: [lba %llu, nlb %llu, deac %u] done\n",
+           lba, nlb, (u32)(deac != 0));
+    return 0;
+}
+
+static int nvme_cmd_dsm(int argc, char **argv)
+{
+    if (argc < 3) {
+        printf("usage: dsm <lba> <nlb> [idr] [idw] [ad]\n");
+        return -1;
+    }
+    u64 lba, nlb, idr = 0, idw = 0, ad = 1;
+    if (parse_u64(argv[1], &lba) != 0 ||
+        parse_u64(argv[2], &nlb) != 0 ||
+        (argc > 3 && parse_u64(argv[3], &idr) != 0) ||
+        (argc > 4 && parse_u64(argv[4], &idw) != 0) ||
+        (argc > 5 && parse_u64(argv[5], &ad) != 0)) {
+        printf("dsm: invalid argument\n");
+        return -1;
+    }
+    if (nlb == 0 || nlb > 0x10000u) {
+        printf("dsm: nlb out of range\n");
+        return -1;
+    }
+    if (lba + nlb > g_nvme.nsze) {
+        printf("dsm: LBA %llu+%llu beyond namespace size %llu\n",
+               lba, nlb, (u64)g_nvme.nsze);
+        return -1;
+    }
+    if (!nvme_dsm_supported()) {
+        printf("dsm: not supported by controller (oncs=0x%04x)\n", g_nvme.oncs);
+        return -1;
+    }
+    static struct nvme_dsm_range range __attribute__((aligned(4096)));
+    range.context_attrs = 0;
+    range.nlb = (u32)(nlb - 1u);
+    range.slba = lba;
+    dsb();
+    int rc = nvme_dataset_mgmt(1, &range, 1, (int)(ad != 0),
+                               (int)(idr != 0), (int)(idw != 0), (int)(ad != 0));
+    if (rc) {
+        printf("dsm: failed rc=%d status=0x%04x (%s)\n",
+               rc, g_nvme.last_status, nvme_status_str(g_nvme.last_status));
+        return -1;
+    }
+    printf("dsm: [lba %llu, nlb %llu, idr %u, idw %u, ad %u] done\n",
+           lba, nlb, (u32)(idr != 0), (u32)(idw != 0), (u32)(ad != 0));
+    return 0;
+}
+
 static int nvme_cmd_flush(int argc, char **argv)
 {
     u64 nsid = 1;
@@ -781,6 +860,10 @@ static const struct cli_command gs_nvme_cli_cmds[] = {
     { "read",          "read <lba> [nlb]", nvme_cmd_read },
     { "write",         "write <lba> [nlb] [pattern]", nvme_cmd_write },
     { "flush",         "flush [nsid]", nvme_cmd_flush },
+    { "write-zeroes",  "write-zeroes <lba> [nlb] [deac] zero logical blocks",
+                        nvme_cmd_write_zeroes },
+    { "dsm",           "dsm <lba> <nlb> [idr] [idw] [ad] dataset management/deallocate",
+                        nvme_cmd_dsm },
     { "sgl",           "sgl [off|single|segment] show or select I/O SGL mode",
                         nvme_cmd_sgl },
     { "format",        "format <lba_size> [ses] format namespace (512/4096 LBA)",

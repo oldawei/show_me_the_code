@@ -913,6 +913,108 @@ int nvme_flush(u32 nsid)
     return nvme_io_submit(&sqe, NULL);
 }
 
+int nvme_write_zeroes_supported(void)
+{
+    return (g_nvme.oncs & NVME_ONCS_WRITE_ZEROES) != 0;
+}
+
+int nvme_dsm_supported(void)
+{
+    return (g_nvme.oncs & NVME_ONCS_DSM) != 0;
+}
+
+int nvme_write_cache_present(void)
+{
+    return (g_nvme.vwc & NVME_VWC_PRESENT) != 0;
+}
+
+/*
+ * Write Zeroes (NVM opcode 0x08): write NLB logical blocks of zeros.
+ * CDW12: NLB is 0-based in bits 15:0; DEAC (bits 26:25) = 1 requests
+ * deallocation of the written blocks. No data buffer is transferred.
+ */
+int nvme_write_zeroes(u32 nsid, u64 lba, u32 nlb, int deac)
+{
+    if (g_nvme.lba_size == 0) {
+        return NVME_E_NOT_RDY;
+    }
+    if (nlb == 0 || nlb > 0x10000u) {
+        return NVME_E_BAD_ARG;
+    }
+    if (lba + nlb > g_nvme.nsze) {
+        return NVME_E_BAD_ARG;
+    }
+    if (!nvme_write_zeroes_supported()) {
+        return NVME_E_ERROR;
+    }
+    struct nvme_sqe sqe;
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = NVME_IO_WRITE_ZEROES;
+    sqe.nsid = nsid;
+    sqe.cdw10 = (u32)(lba & 0xffffffffu);
+    sqe.cdw11 = (u32)(lba >> 32);
+    sqe.cdw12 = ((nlb - 1u) & 0xffffu) |
+                (deac ? (1u << NVME_WZ_DEAC_SHIFT) : 0);
+    return nvme_io_submit(&sqe, NULL);
+}
+
+/*
+ * Dataset Management (NVM opcode 0x09): send an array of LBA ranges via
+ * the data buffer. CDW10[7:0] holds the number of ranges minus one;
+ * CDW11 carries the attribute bits (IDR/IDW/AD). deallocate sets AD.
+ * The caller's range buffer must be 4 KiB-page aligned (DMA requirement).
+ */
+int nvme_dataset_mgmt(u32 nsid, const struct nvme_dsm_range *ranges,
+                      u32 nranges, int deallocate, int idr, int idw, int ad)
+{
+    if (g_nvme.lba_size == 0) {
+        return NVME_E_NOT_RDY;
+    }
+    if (ranges == NULL || nranges == 0 || nranges > 256) {
+        return NVME_E_BAD_ARG;
+    }
+    if (((u32)ranges & 0xfff) != 0) {
+        return NVME_E_BAD_ARG;
+    }
+    if (!nvme_dsm_supported()) {
+        return NVME_E_ERROR;
+    }
+    for (u32 i = 0; i < nranges; ++i) {
+        u64 slba = ranges[i].slba;
+        u32 len = ranges[i].nlb + 1u;
+        if (len == 0 || slba + len > g_nvme.nsze) {
+            return NVME_E_BAD_ARG;
+        }
+    }
+    u32 bytes = nranges * sizeof(struct nvme_dsm_range);
+
+    struct nvme_sqe sqe;
+    memset(&sqe, 0, sizeof(sqe));
+    sqe.opcode = NVME_IO_DATASET_MGMT;
+    sqe.nsid = nsid;
+    sqe.cdw10 = (nranges - 1u) & 0xffu;
+    sqe.cdw11 = (idr ? NVME_DSM_IDR : 0) |
+                (idw ? NVME_DSM_IDW : 0) |
+                (deallocate || ad ? NVME_DSM_AD : 0);
+    if (nvme_fill_io_data((u64)(u32)ranges, bytes, &sqe)) {
+        return NVME_E_BAD_ARG;
+    }
+    return nvme_io_submit(&sqe, NULL);
+}
+
+int nvme_deallocate(u32 nsid, u64 lba, u32 nlb)
+{
+    static struct nvme_dsm_range range __attribute__((aligned(4096)));
+    if (nlb == 0 || nlb > 0x10000u) {
+        return NVME_E_BAD_ARG;
+    }
+    range.context_attrs = 0;
+    range.nlb = nlb - 1u;
+    range.slba = lba;
+    dsb();
+    return nvme_dataset_mgmt(nsid, &range, 1, 1, 0, 0, 0);
+}
+
 int nvme_io_passthrough(u32 nsid, u8 opcode, u64 lba, u16 nlb,
                         void *data, u32 data_len, u32 *result)
 {

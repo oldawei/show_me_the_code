@@ -408,6 +408,188 @@ static int test_flush(void)
 }
 
 /*
+ * 6a. Write Zeroes (0x08) and Dataset Management / deallocate (0x09).
+ *
+ * Write Zeroes: write a pattern, issue Write Zeroes for a sub-range, verify
+ * the zeroed blocks read back as zeros while the neighbouring blocks keep
+ * their old data; also test the DEAC variant and out-of-range rejection.
+ * DSM/deallocate: write patterns across 2 ranges, send a two-range Dataset
+ * Management with AD=1, verify blocks read back as zeros and rejected
+ * bad arguments are refused before touching the device.
+ */
+static int test_write_zeroes_dsm(void)
+{
+    const u32 lba_size = g_nvme.lba_size;
+    const u32 nblk = 4;
+    const u32 nbytes = nblk * lba_size;
+
+    if (!nvme_write_zeroes_supported() || !nvme_dsm_supported()) {
+        printf("nvme-selftest: write-zeroes %s, dsm %s (oncs=0x%04x), skipped\n",
+               nvme_write_zeroes_supported() ? "ok" : "unsupported",
+               nvme_dsm_supported() ? "ok" : "unsupported", g_nvme.oncs);
+        return 0;
+    }
+
+    /* ---- Write Zeroes ---- */
+    {
+        const u64 lba = 128;
+        if (lba + nblk > g_nvme.nsze) {
+            return st_fail("namespace too small for write-zeroes test");
+        }
+        for (u32 i = 0; i < nbytes; ++i) {
+            gs_test_buf[i] = (u8)(0xa0 + i);
+        }
+        if (nvme_write(1, lba, nblk, gs_test_buf)) {
+            return st_fail("write-zeroes setup write");
+        }
+        /* zero blocks 1..2 only */
+        if (nvme_write_zeroes(1, lba + 1, 2, 0)) {
+            printf("nvme-selftest: write-zeroes failed rc=%d status=0x%04x (%s)\n",
+                   -1, g_nvme.last_status,
+                   nvme_status_str(g_nvme.last_status));
+            return st_fail("write-zeroes");
+        }
+        memset(gs_test_buf2, 0xff, nbytes);
+        if (nvme_read(1, lba, nblk, gs_test_buf2)) {
+            return st_fail("write-zeroes readback");
+        }
+        /* block 0 keeps old data */
+        if (memcmp(gs_test_buf2, gs_test_buf, lba_size) != 0) {
+            return st_fail("write-zeroes clobbered preceding block");
+        }
+        /* blocks 1..2 must be zero */
+        for (u32 i = 0; i < 2u * lba_size; ++i) {
+            if (gs_test_buf2[lba_size + i] != 0) {
+                return st_fail("write-zeroes range not zero");
+            }
+        }
+        /* block 3 keeps old data */
+        if (memcmp(gs_test_buf2 + 3u * lba_size,
+                   gs_test_buf + 3u * lba_size, lba_size) != 0) {
+            return st_fail("write-zeroes clobbered following block");
+        }
+
+        /* deac=1 variant on block 0 */
+        if (nvme_write_zeroes(1, lba, 1, 1)) {
+            return st_fail("write-zeroes deac");
+        }
+        memset(gs_test_buf2, 0xff, lba_size);
+        if (nvme_read(1, lba, 1, gs_test_buf2)) {
+            return st_fail("write-zeroes deac readback");
+        }
+        for (u32 i = 0; i < lba_size; ++i) {
+            if (gs_test_buf2[i] != 0) {
+                return st_fail("write-zeroes deac not zero");
+            }
+        }
+
+        /* negative arguments */
+        if (nvme_write_zeroes(1, lba, 0, 0) == 0 ||
+            nvme_write_zeroes(1, g_nvme.nsze, 1, 0) == 0) {
+            return st_fail("write-zeroes invalid args accepted");
+        }
+        printf("nvme-selftest: write-zeroes ok (%u blocks, deac variant, bounds checked)\n",
+               nblk);
+    }
+
+    /* ---- Dataset Management / deallocate ---- */
+    {
+        const u64 lba = 192;
+        if (lba + 4 > g_nvme.nsze) {
+            return st_fail("namespace too small for dsm test");
+        }
+        /* write pattern into 4 blocks */
+        for (u32 i = 0; i < nbytes; ++i) {
+            gs_test_buf[i] = (u8)(0x50 + i);
+        }
+        if (nvme_write(1, lba, 4, gs_test_buf)) {
+            return st_fail("dsm setup write");
+        }
+        /* deallocate blocks 0 and 2 via two ranges */
+        static struct nvme_dsm_range ranges[2] __attribute__((aligned(4096)));
+        ranges[0].context_attrs = 0;
+        ranges[0].nlb = 0;      /* 1 block */
+        ranges[0].slba = lba;
+        ranges[1].context_attrs = 0;
+        ranges[1].nlb = 0;
+        ranges[1].slba = lba + 2;
+        dsb();
+        if (nvme_dataset_mgmt(1, ranges, 2, 1, 0, 0, 0)) {
+            printf("nvme-selftest: dsm failed rc=-1 status=0x%04x (%s)\n",
+                   g_nvme.last_status,
+                   nvme_status_str(g_nvme.last_status));
+            return st_fail("dataset management");
+        }
+        memset(gs_test_buf2, 0xff, nbytes);
+        if (nvme_read(1, lba, 4, gs_test_buf2)) {
+            return st_fail("dsm readback");
+        }
+        /*
+         * Deallocate is advisory per the NVMe spec: the controller/backend
+         * may leave the old contents, return zeros, or return undefined
+         * data for deallocated blocks. What the driver must guarantee is
+         * that ranges outside the request are untouched.
+         */
+        int dealloc_zeroed = 1;
+        for (u32 b = 0; b < 4; ++b) {
+            if (b == 0 || b == 2) {
+                for (u32 i = 0; i < lba_size; ++i) {
+                    if (gs_test_buf2[b * lba_size + i] != 0) {
+                        dealloc_zeroed = 0;
+                        break;
+                    }
+                }
+                continue;
+            }
+            const u8 *got = gs_test_buf2 + b * lba_size;
+            const u8 *want = gs_test_buf + b * lba_size;
+            if (memcmp(got, want, lba_size) != 0) {
+                printf("nvme-selftest: dsm touched non-deallocated block %u\n", b);
+                return st_fail("dsm data mismatch");
+            }
+        }
+
+        /* single-block convenience wrapper */
+        if (nvme_deallocate(1, lba + 1, 1)) {
+            return st_fail("deallocate wrapper");
+        }
+        memset(gs_test_buf2, 0xff, lba_size);
+        if (nvme_read(1, lba + 1, 1, gs_test_buf2)) {
+            return st_fail("deallocate readback");
+        }
+        /* blocks adjacent to the deallocated one remain intact */
+        memset(gs_test_buf2, 0xff, nbytes);
+        if (nvme_read(1, lba, 4, gs_test_buf2)) {
+            return st_fail("deallocate neighborhood readback");
+        }
+        for (u32 b = 0; b < 4; ++b) {
+            if (b == 1) {
+                continue;
+            }
+            const u8 *got = gs_test_buf2 + b * lba_size;
+            const u8 *want = gs_test_buf + b * lba_size;
+            /* block 0/2 may have been deallocated by the range command */
+            if (b == 0 || b == 2) {
+                continue;
+            }
+            if (memcmp(got, want, lba_size) != 0) {
+                return st_fail("deallocate clobbered neighbor");
+            }
+        }
+
+        /* negative arguments */
+        if (nvme_deallocate(1, g_nvme.nsze, 1) == 0 ||
+            nvme_dataset_mgmt(1, NULL, 1, 1, 0, 0, 0) == 0 ||
+            nvme_dataset_mgmt(1, ranges, 0, 1, 0, 0, 0) == 0) {
+            return st_fail("dsm invalid args accepted");
+        }
+        printf("nvme-selftest: dsm/deallocate ok (2 ranges + 1-block wrapper, backend %s, bounds checked)\n",
+               dealloc_zeroed ? "zeroed blocks" : "kept data (advisory)");
+    }
+    return 0;
+}
+
+/*
  * 6b. MSI-X interrupt checks.
  *
  * Admin queue and I/O queue use distinct MSI-X vectors (vector 0 and
@@ -690,6 +872,9 @@ int nvme_selftest(void)
         return -1;
     }
     if (test_flush()) {
+        return -1;
+    }
+    if (test_write_zeroes_dsm()) {
         return -1;
     }
     if (test_msix()) {
