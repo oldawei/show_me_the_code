@@ -107,10 +107,6 @@ struct virtio_net {
 	u32 qsize;	// queue0 size
 	u64 features;	// negotiated driver features
     volatile u16 tx_done;	// interrupt-mode tx completion flag
-    u16 rx_used_idx;
-	u16 rx_avail_idx;
-	u16 tx_used_idx;
-	u16 tx_avail_idx;
 };
 
 int virtio_net_init(u32 base);

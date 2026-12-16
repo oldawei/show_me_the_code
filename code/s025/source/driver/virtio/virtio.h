@@ -61,6 +61,10 @@ enum virtio_err {
  *
  * - Each driver is a singleton (one rng/blk/net device). virtio_net_rx()
  *   is an interrupt-context helper; the ISR passes it a static buffer.
+ *
+ * - virtio-ring supports both the split and the packed (VIRTIO_F_RING_PACKED)
+ *   virtqueue layouts. Drivers negotiate bit 34 when the device offers it
+ *   (QEMU: -device ...,packed=on) and the ring layer selects the layout.
  */
 
 /*

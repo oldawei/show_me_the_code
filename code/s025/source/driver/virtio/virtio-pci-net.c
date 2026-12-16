@@ -63,10 +63,6 @@ static int virtio_pci_net_setup(void)
     // drop any bookkeeping left over from a previous (possibly wedged) run
     net->features = 0;
     net->tx_done = 0;
-    net->rx_used_idx = 0;
-    net->rx_avail_idx = 0;
-    net->tx_used_idx = 0;
-    net->tx_avail_idx = 0;
 
     // reset device
     virtio_pci_set_status(hw, 0);
@@ -88,7 +84,8 @@ static int virtio_pci_net_setup(void)
     printf("device features: 0x%016llx\n", device_features);
     u64 features = (1ULL << VIRTIO_NET_F_MAC) |
                    (1ULL << VIRTIO_NET_F_STATUS) |
-                   (1ULL << VIRTIO_F_VERSION_1);
+                   (1ULL << VIRTIO_F_VERSION_1) |
+                   (1ULL << VIRTIO_F_RING_PACKED);
     features &= device_features;
     if (!(features & (1ULL << VIRTIO_F_VERSION_1))) {
         printf("virtio net: VIRTIO_F_VERSION_1 not supported\n");
@@ -131,22 +128,24 @@ static int virtio_pci_net_setup(void)
     printf("queue_0 max size: %d\n", max);
     net->qsize = qsize;
 
-    int r = virtio_vring_init(&net->rx_vr, gs_net_rbuf, sizeof(gs_net_rbuf), qsize, qnum);
+    int packed = (features & (1ULL << VIRTIO_F_RING_PACKED)) != 0;
+    int r = virtio_vring_init(&net->rx_vr, gs_net_rbuf, sizeof(gs_net_rbuf), qsize, qnum, packed);
     if (r) {
         printf("virtio_vring_init failed1: %d\n", r);
         return r;
     }
 
-    r = virtio_vring_init(&net->tx_vr, gs_net_tbuf, sizeof(gs_net_tbuf), qsize, qnum + 1);
+    r = virtio_vring_init(&net->tx_vr, gs_net_tbuf, sizeof(gs_net_tbuf), qsize, qnum + 1, packed);
     if (r) {
         printf("virtio_vring_init failed2: %d\n", r);
         return r;
     }
 
     for (int i = 0; i < qsize; i++) {
-        virtio_vring_fill_desc(net->rx_vr.desc + i, (u32)&net->rx_pkt[i],
-                sizeof(struct virtio_net_rxpkt), VRING_DESC_F_WRITE, 0);
-        virtio_vring_add_avail(net->rx_vr.avail, i, qsize);
+        u16 head = virtio_vring_head(&net->rx_vr);
+        struct vring_desc_info d = { (u64)(u32)&net->rx_pkt[head],
+                sizeof(struct virtio_net_rxpkt), VRING_DESC_F_WRITE };
+        virtio_vring_add(&net->rx_vr, &d, 1, 0);
     }
 
     // set queue size.
@@ -185,10 +184,8 @@ static void virtio_pci_net_abort(void)
 
     net->features = 0;
     net->tx_done = 0;
-    net->rx_used_idx = 0;
-    net->rx_avail_idx = 0;
-    net->tx_used_idx = 0;
-    net->tx_avail_idx = 0;
+    virtio_vring_reset(&net->rx_vr);
+    virtio_vring_reset(&net->tx_vr);
 }
 
 int virtio_pci_net_init(void)
@@ -250,7 +247,6 @@ void virtio_pci_net_cfg(void)
 
 static int virtio_pci_net_tx_submit(u8 *buf, int buf_len, int suppress_irq, int *idx0)
 {
-    int idx[2];
     struct virtio_net *net = &gs_virtio_net;
 
     if (!buf || buf_len <= 0 || buf_len > VIRTIO_NET_PKT_LEN || net->qsize == 0) {
@@ -258,26 +254,17 @@ static int virtio_pci_net_tx_submit(u8 *buf, int buf_len, int suppress_irq, int 
         return VIRTIO_E_ERROR;
     }
 
-    // polling reaps the used entry itself, so tell the device to stay quiet
-    virtio_vring_set_interrupt(&net->tx_vr, !suppress_irq);
+    u16 head = virtio_vring_head(&net->tx_vr);
+    VLOG("tx head: %d\n", head);
 
-    idx[0] = net->tx_avail_idx++ % net->tx_vr.size;
-    idx[1] = net->tx_avail_idx++ % net->tx_vr.size;
-
-    VLOG("tx idx: %d, %d\n", idx[0], idx[1]);
-
-    // fill descriptor: net hdr
-    virtio_vring_fill_desc(net->tx_vr.desc + idx[0], (u32)&net->tx_hdr[idx[0]],
-            sizeof(struct virtio_net_txhdr), VRING_DESC_F_NEXT, idx[1]);
-
-    // fill descriptor: net pkt
-    virtio_vring_fill_desc(net->tx_vr.desc + idx[1], (u32)buf, buf_len,
-            0, 0);
-
-    virtio_vring_add_avail(net->tx_vr.avail, idx[0], net->tx_vr.size);
+    struct vring_desc_info d[2] = {
+        { (u64)(u32)&net->tx_hdr[head], sizeof(struct virtio_net_txhdr), 0 },
+        { (u64)(u32)buf, (u32)buf_len, 0 },
+    };
+    virtio_vring_add(&net->tx_vr, d, 2, suppress_irq);
     virtio_pci_set_queue_notify(&gs_virtio_net_hw, 1);
 
-    *idx0 = idx[0];
+    *idx0 = head;
     return 0;
 }
 
@@ -307,9 +294,14 @@ int virtio_pci_net_tx(u8 *buf, int buf_len)
         }
     }
 
-    dsb();
-    // consume the used entry; for TX the device reports a zero length
-    net->tx_used_idx += 1;
+    u32 id = 0, len = 0;
+    if (!virtio_vring_pop_used(&net->tx_vr, &id, &len)) {
+        return VIRTIO_E_ERROR;
+    }
+    if ((int)id != idx0) {
+        printf("virtio_pci_net_tx: unexpected id %d (want %d)\n", (int)id, idx0);
+        return VIRTIO_E_ERROR;
+    }
     return 0;
 }
 
@@ -323,11 +315,8 @@ int virtio_pci_net_tx_poll(u8 *buf, int buf_len)
         return VIRTIO_E_ERROR;
     }
 
-    // the device writes used->idx behind our back: force a re-read
-    volatile u16 *pusr_idx = &net->tx_vr.used->idx;
-
     u32 start = rdtime();
-    while (net->tx_used_idx == *pusr_idx) {
+    while (!virtio_vring_used_ready(&net->tx_vr)) {
         if (rdtime() - start > VIRTIO_TIMEOUT_TICKS) {
             printf("virtio_pci_net_tx_poll: timeout, resetting device\n");
             if (virtio_pci_net_setup()) {
@@ -337,8 +326,14 @@ int virtio_pci_net_tx_poll(u8 *buf, int buf_len)
         }
     }
 
-    dsb();
-    net->tx_used_idx += 1;
+    u32 id = 0, len = 0;
+    if (!virtio_vring_pop_used(&net->tx_vr, &id, &len)) {
+        return VIRTIO_E_ERROR;
+    }
+    if ((int)id != idx0) {
+        printf("virtio_pci_net_tx_poll: unexpected id %d (want %d)\n", (int)id, idx0);
+        return VIRTIO_E_ERROR;
+    }
     return 0;
 }
 
@@ -346,25 +341,20 @@ int virtio_pci_net_rx(u8 *buf)
 {
     int qnum = 0;
     struct virtio_net *net = &gs_virtio_net;
+    u32 id = 0, ulen = 0;
 
-    //printf("plic pending: 0x%016llx\n", plic_get_pending());
-    if (net->rx_used_idx == net->rx_vr.used->idx) { // not rx pkt
+    if (!virtio_vring_pop_used(&net->rx_vr, &id, &ulen)) { // not rx pkt
         return 0;
     }
-
-    //printf("virtio_rng_read done, b: %p\n", buf);
-    int nn = net->rx_used_idx % net->rx_vr.size;
-    net->rx_used_idx += 1;
-    VLOG("rx idx: %d\n", nn);
-
-    int idx = net->rx_vr.used->ring[nn].id;
-    if (idx < 0 || idx >= (int)net->rx_vr.size) {
-        printf("virtio_pci_net_rx: bad id %d\n", idx);
+    if (id >= net->rx_vr.size) {
+        printf("virtio_pci_net_rx: bad id %d\n", (int)id);
         return 0;
     }
+    VLOG("rx id: %d\n", (int)id);
+
     // VIRTIO 1.0 header is 12 bytes (MRG_RXBUF is not negotiated, so each
     // used entry holds exactly one packet and num_buffers is always 0)
-    int rlen = (int)net->rx_vr.used->ring[nn].len - (int)sizeof(struct virtio_net_txhdr);
+    int rlen = (int)ulen - (int)sizeof(struct virtio_net_txhdr);
     if (rlen < 0) {
         rlen = 0;
     }
@@ -372,14 +362,18 @@ int virtio_pci_net_rx(u8 *buf)
         rlen = VIRTIO_NET_PKT_LEN;
     }
     VLOG("rlen: %d\n", rlen);
-    memcpy(buf, net->rx_pkt[idx].pkt, rlen);
+    memcpy(buf, net->rx_pkt[id].pkt, rlen);
 
     for (int i = 0; i < rlen; ++i) {
         VLOG("%02x%s", buf[i], ((i + 1) % 16 == 0) ? "\n" : " ");
     }
     VLOG("\n");
 
-    virtio_vring_add_avail(net->rx_vr.avail, idx, net->rx_vr.size);
+    // hand a fresh buffer back to the device
+    u16 head = virtio_vring_head(&net->rx_vr);
+    struct vring_desc_info d = { (u64)(u32)&net->rx_pkt[head],
+            sizeof(struct virtio_net_rxpkt), VRING_DESC_F_WRITE };
+    virtio_vring_add(&net->rx_vr, &d, 1, 0);
     virtio_pci_set_queue_notify(&gs_virtio_net_hw, qnum);
 
     return rlen;
@@ -400,7 +394,7 @@ int virtio_pci_net_tx_isr(int irq)
     dsb();
 
     // only wake a waiter when there really is a completed tx entry
-    if (net->tx_used_idx != net->tx_vr.used->idx) {
+    if (virtio_vring_used_ready(&net->tx_vr)) {
         net->tx_done = 1;
     }
     return 0;
@@ -416,11 +410,11 @@ int virtio_pci_net_intr(int irq)
     (void)irq;
     (void)virtio_pci_clear_isr(&gs_virtio_net_hw);
     dsb();
-    if (net->tx_used_idx != net->tx_vr.used->idx) {
+    if (virtio_vring_used_ready(&net->tx_vr)) {
         net->tx_done = 1;
     }
 
-    while (net->rx_used_idx != net->rx_vr.used->idx) {
+    while (virtio_vring_used_ready(&net->rx_vr)) {
         virtio_pci_net_rx(buf);
         // todo: send pkt to tcp/ip stack
     }
@@ -441,10 +435,8 @@ int virtio_pci_net_close(void)
 
     net->features = 0;
     net->tx_done = 0;
-    net->rx_used_idx = 0;
-    net->rx_avail_idx = 0;
-    net->tx_used_idx = 0;
-    net->tx_avail_idx = 0;
+    virtio_vring_reset(&net->rx_vr);
+    virtio_vring_reset(&net->tx_vr);
 
     return 0;
 }

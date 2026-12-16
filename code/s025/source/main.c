@@ -20,6 +20,7 @@ void virtio_pci_blk_test(void);
 void virtio_mmio_net_test(void);
 void virtio_mmio_rng_test(void);
 void virtio_mmio_blk_test(void);
+void virtio_ring_test(void);
 
 int version = 20230917;
 char *hello = "Hello, qemu and risc-v!";
@@ -51,6 +52,9 @@ int main( void )
 	aclint_add_mtimecmp(D_CLOCK_RATE, 0);
 	imsic_ipi_send(APLIC_SUPERVISOR, 0);
 
+	// ring interface tests (no device needed); covers packed wrap counter
+	virtio_ring_test();
+
 	// virtio-mmio devices (absent -> init returns < 0 and the test skips)
 	virtio_mmio_rng_test();
 	virtio_mmio_blk_test();
@@ -68,11 +72,299 @@ int main( void )
 }
 
 /* ------------------------------------------------------------------ */
+/* virtio-ring interface tests                                         */
+/*                                                                     */
+/* Exercise the split and packed ring state machines directly without  */
+/* a device: submit chains, simulate the device writing used entries,  */
+/* and check descriptor flags and wrap counters across ring wraps.     */
+/* ------------------------------------------------------------------ */
+
+static u8 gs_ring_test_buf[3*4096] __attribute__((aligned(4096)));
+
+static int ring_expect(int cond, const char *what)
+{
+	if (!cond) {
+		printf("virtio-ring test FAILED: %s\n", what);
+		return -1;
+	}
+	return 0;
+}
+
+static int ring_test_split(void)
+{
+	struct vring vr;
+	const int qsize = 8;
+
+	if (ring_expect(virtio_vring_init(&vr, gs_ring_test_buf,
+			sizeof(gs_ring_test_buf), qsize, 0, 0) == 0, "split init")) {
+		return -1;
+	}
+
+	virtio_vring_set_interrupt(&vr, 0);
+	if (ring_expect((vr.avail->flags & VRING_AVAIL_F_NO_INTERRUPT) != 0,
+			"split suppress irq")) {
+		return -1;
+	}
+	virtio_vring_set_interrupt(&vr, 1);
+	if (ring_expect((vr.avail->flags & VRING_AVAIL_F_NO_INTERRUPT) == 0,
+			"split enable irq")) {
+		return -1;
+	}
+
+	u64 model_avail = 0;	// descriptors added
+	u64 model_used = 0;	// chains completed
+	const int total_chains = 12;	// enough to wrap the 8-entry ring
+
+	for (int c = 0; c < total_chains; ++c) {
+		int n = (c % 3) + 1;
+		u16 head = virtio_vring_head(&vr);
+
+		if (ring_expect(head == (u16)(model_avail % qsize),
+				"split head slot")) {
+			return -1;
+		}
+
+		struct vring_desc_info d[3];
+		for (int i = 0; i < n; ++i) {
+			d[i].addr = 0x1000 + c * 0x100 + i;
+			d[i].len = 16 + i;
+			d[i].flags = (i == n - 1) ? VRING_DESC_F_WRITE : 0;
+		}
+		virtio_vring_add(&vr, d, n, 0);
+
+		for (int i = 0; i < n; ++i) {
+			u16 slot = (u16)((model_avail + i) % qsize);
+			u16 next = (u16)((model_avail + i + 1) % qsize);
+			volatile struct vring_desc *desc = &vr.desc[slot];
+
+			if (ring_expect(desc->addr == d[i].addr &&
+					desc->len == d[i].len, "split desc addr/len")) {
+				return -1;
+			}
+			if (ring_expect((desc->flags & VRING_DESC_F_WRITE) ==
+					(d[i].flags & VRING_DESC_F_WRITE),
+					"split desc write flag")) {
+				return -1;
+			}
+			if (i + 1 < n) {
+				if (ring_expect((desc->flags & VRING_DESC_F_NEXT) &&
+						desc->next == next, "split desc next")) {
+					return -1;
+				}
+			} else if (ring_expect((desc->flags & VRING_DESC_F_NEXT) == 0,
+					"split desc end")) {
+				return -1;
+			}
+		}
+		if (ring_expect(vr.avail->idx == (u16)(c + 1), "split avail idx")) {
+			return -1;
+		}
+		model_avail += n;
+
+		// simulate the device completing this chain
+		volatile struct vring_used *used = (volatile struct vring_used *)vr.used;
+		u16 uslot = (u16)(model_used % qsize);
+		used->ring[uslot].id = head;
+		used->ring[uslot].len = (u32)(0x200 + c);
+		dsb();
+		used->idx = (u16)(model_used + 1);
+		dsb();
+
+		if (ring_expect(virtio_vring_used_ready(&vr), "split used ready")) {
+			return -1;
+		}
+		u32 id = 0, len = 0;
+		if (ring_expect(virtio_vring_pop_used(&vr, &id, &len) == 1,
+				"split pop used")) {
+			return -1;
+		}
+		if (ring_expect(id == head && len == (u32)(0x200 + c),
+				"split used id/len")) {
+			return -1;
+		}
+		model_used += 1;
+	}
+
+	// resetting must put the ring back at its initial state
+	virtio_vring_reset(&vr);
+	if (ring_expect(virtio_vring_head(&vr) == 0 && vr.avail_idx == 0 &&
+			vr.used_idx == 0, "split reset")) {
+		return -1;
+	}
+	return 0;
+}
+
+static int ring_test_packed(void)
+{
+	struct vring vr;
+	const int qsize = 8;
+
+	if (ring_expect(virtio_vring_init(&vr, gs_ring_test_buf,
+			sizeof(gs_ring_test_buf), qsize, 0, 1) == 0, "packed init")) {
+		return -1;
+	}
+	if (ring_expect(vr.packed == 1 && vr.p_avail_wrap == 1 &&
+			vr.p_used_wrap == 1 && vr.p_next_avail == 0 &&
+			vr.p_last_used == 0, "packed initial state")) {
+		return -1;
+	}
+
+	virtio_vring_set_interrupt(&vr, 0);
+	if (ring_expect(vr.driver_event->flags ==
+			VRING_PACKED_EVENT_FLAG_DISABLE, "packed suppress irq")) {
+		return -1;
+	}
+	virtio_vring_set_interrupt(&vr, 1);
+	if (ring_expect(vr.driver_event->flags ==
+			VRING_PACKED_EVENT_FLAG_ENABLE, "packed enable irq")) {
+		return -1;
+	}
+
+	u64 model_avail = 0;	// descriptors added
+	u64 model_used = 0;	// descriptors reaped
+	int saw_wrap_chain = 0;
+	const int total_chains = 12;
+
+	for (int c = 0; c < total_chains; ++c) {
+		int n = (c % 3) + 1;
+		u16 head = virtio_vring_head(&vr);
+		u16 exp_head = (u16)(model_avail % qsize);
+
+		if (ring_expect(head == exp_head, "packed head slot")) {
+			return -1;
+		}
+		if ((int)exp_head + n > qsize) {
+			saw_wrap_chain = 1;	// this chain crosses the ring end
+		}
+
+		struct vring_desc_info d[3];
+		for (int i = 0; i < n; ++i) {
+			d[i].addr = 0x3000 + c * 0x100 + i;
+			d[i].len = 32 + i;
+			d[i].flags = (i == n - 1) ? VRING_DESC_F_WRITE : 0;
+		}
+		virtio_vring_add(&vr, d, n, 0);
+
+		// check every descriptor's flags: AVAIL = wrap of that descriptor,
+		// USED = inverse, NEXT on all but the last
+		for (int i = 0; i < n; ++i) {
+			u64 idx = model_avail + i;
+			u16 slot = (u16)(idx % qsize);
+			u8 w = (u8)(1 ^ ((idx / qsize) & 1));
+			volatile struct vring_packed_desc *pd = &vr.pdesc[slot];
+
+			if (ring_expect(pd->addr == d[i].addr &&
+					pd->len == d[i].len, "packed desc addr/len")) {
+				return -1;
+			}
+			if (ring_expect((pd->flags & VRING_DESC_F_WRITE) ==
+					(d[i].flags & VRING_DESC_F_WRITE),
+					"packed desc write flag")) {
+				return -1;
+			}
+			if (i + 1 < n) {
+				if (ring_expect((pd->flags & VRING_DESC_F_NEXT) != 0,
+						"packed desc next")) {
+					return -1;
+				}
+			} else if (ring_expect((pd->flags & VRING_DESC_F_NEXT) == 0,
+					"packed desc end")) {
+				return -1;
+			}
+			u8 avail = (pd->flags >> VRING_PACKED_DESC_F_AVAIL) & 1;
+			u8 used = (pd->flags >> VRING_PACKED_DESC_F_USED) & 1;
+			if (ring_expect(avail == w && used == (u8)!w,
+					"packed avail/used flags")) {
+				return -1;
+			}
+		}
+
+		model_avail += n;
+
+		// the driver wrap counter flips every time the ring wraps
+		u8 exp_avail_wrap = (u8)(1 ^ ((model_avail / qsize) & 1));
+		if (ring_expect(vr.p_avail_wrap == exp_avail_wrap,
+				"packed avail wrap counter")) {
+			return -1;
+		}
+
+		// simulate the device completing the chain: USED = wrap, AVAIL = wrap
+		for (int i = 0; i < n; ++i) {
+			u64 idx = model_used + i;
+			u16 slot = (u16)(idx % qsize);
+			u8 w = (u8)(1 ^ ((idx / qsize) & 1));
+			volatile struct vring_packed_desc *pd = &vr.pdesc[slot];
+			u16 flags = pd->flags &
+				~((1 << VRING_PACKED_DESC_F_AVAIL) |
+				  (1 << VRING_PACKED_DESC_F_USED));
+			if (w) {
+				flags |= (1 << VRING_PACKED_DESC_F_AVAIL) |
+					 (1 << VRING_PACKED_DESC_F_USED);
+			}
+			pd->flags = flags;
+		}
+		vr.pdesc[head].len = (u32)(0x400 + c);
+		dsb();
+
+		if (ring_expect(virtio_vring_used_ready(&vr), "packed used ready")) {
+			return -1;
+		}
+		u32 id = 0, len = 0;
+		if (ring_expect(virtio_vring_pop_used(&vr, &id, &len) == 1,
+				"packed pop used")) {
+			return -1;
+		}
+		if (ring_expect(id == head && len == (u32)(0x400 + c),
+				"packed used id/len")) {
+			return -1;
+		}
+
+		model_used += n;
+		u8 exp_used_wrap = (u8)(1 ^ ((model_used / qsize) & 1));
+		if (ring_expect(vr.p_used_wrap == exp_used_wrap,
+				"packed used wrap counter")) {
+			return -1;
+		}
+		if (ring_expect(!virtio_vring_used_ready(&vr),
+				"packed idle after pop")) {
+			return -1;
+		}
+	}
+
+	if (ring_expect(saw_wrap_chain, "packed chain crossing wrap boundary")) {
+		return -1;
+	}
+	if (ring_expect(model_avail > (u64)qsize * 2,
+			"packed wrap counter toggled multiple times")) {
+		return -1;
+	}
+
+	virtio_vring_reset(&vr);
+	if (ring_expect(virtio_vring_head(&vr) == 0 && vr.p_avail_wrap == 1 &&
+			vr.p_used_wrap == 1 && vr.p_next_avail == 0 &&
+			vr.p_last_used == 0, "packed reset")) {
+		return -1;
+	}
+	return 0;
+}
+
+void virtio_ring_test(void)
+{
+	printf("virtio-ring interface test...\n");
+	if (ring_test_split() < 0 || ring_test_packed() < 0) {
+		return;
+	}
+	printf("virtio-ring interface test passed!\n");
+}
+
+/* ------------------------------------------------------------------ */
 /* transport independent test logic                                    */
 /* ------------------------------------------------------------------ */
 
 #define DATA_LEN	(SECTOR_SIZE*2)
-#define TEST_CNT  	(16) //(64*1024*1024/DATA_LEN) // 64MB
+// 24 iterations x 2 requests x 3 descriptors = 144 descriptors > 128, so the
+// blk ring wraps around at least once in both split and packed layouts
+#define TEST_CNT  	(24) //(64*1024*1024/DATA_LEN) // 64MB
 
 struct blk_ops {
 	const char *name;
@@ -408,7 +700,7 @@ static void net_test(const struct net_ops *ops)
 		}
 	}
 
-	printf("%s test done\n", ops->name);
+	printf("%s test passed!\n", ops->name);
 }
 
 /* ------------------------------------------------------------------ */

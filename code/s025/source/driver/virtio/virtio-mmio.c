@@ -114,11 +114,16 @@ void virtio_mmio_set_queue_addr(u32 base, int qnum, struct vring *vr)
     VTMO_REG(base, VIRTIO_MMIO_QUEUE_SEL) = qnum;
 	dsb();
 
-    VTMO_REG(base, VIRTIO_MMIO_QUEUE_DESC_LOW) = (u32)vr->desc;
+    // packed ring: descriptor ring / driver area / device area
+    u32 desc  = vr->packed ? (u32)vr->pdesc        : (u32)vr->desc;
+    u32 avail = vr->packed ? (u32)vr->driver_event : (u32)vr->avail;
+    u32 used  = vr->packed ? (u32)vr->device_event : (u32)vr->used;
+
+    VTMO_REG(base, VIRTIO_MMIO_QUEUE_DESC_LOW) = desc;
     VTMO_REG(base, VIRTIO_MMIO_QUEUE_DESC_HIGH) = 0;
-    VTMO_REG(base, VIRTIO_MMIO_QUEUE_AVAIL_LOW) = (u32)vr->avail;
+    VTMO_REG(base, VIRTIO_MMIO_QUEUE_AVAIL_LOW) = avail;
     VTMO_REG(base, VIRTIO_MMIO_QUEUE_AVAIL_HIGH) = 0;
-    VTMO_REG(base, VIRTIO_MMIO_QUEUE_USED_LOW) = (u32)vr->used;
+    VTMO_REG(base, VIRTIO_MMIO_QUEUE_USED_LOW) = used;
     VTMO_REG(base, VIRTIO_MMIO_QUEUE_USED_HIGH) = 0;
 }
 

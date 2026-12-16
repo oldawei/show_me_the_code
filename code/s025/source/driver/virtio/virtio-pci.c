@@ -227,11 +227,16 @@ void virtio_pci_set_queue_addr(virtio_pci_hw_t *hw, int qid, struct vring *vr)
     PCI_REG16(&cfg->queue_select) = qid;
     dsb();
 
-    PCI_REG32(&cfg->queue_desc_lo) = (u32)vr->desc;
+    // packed ring: descriptor ring / driver area / device area
+    u32 desc  = vr->packed ? (u32)vr->pdesc        : (u32)vr->desc;
+    u32 avail = vr->packed ? (u32)vr->driver_event : (u32)vr->avail;
+    u32 used  = vr->packed ? (u32)vr->device_event : (u32)vr->used;
+
+    PCI_REG32(&cfg->queue_desc_lo) = desc;
     PCI_REG32(&cfg->queue_desc_hi) = 0;
-    PCI_REG32(&cfg->queue_avail_lo) = (u32)vr->avail;
+    PCI_REG32(&cfg->queue_avail_lo) = avail;
     PCI_REG32(&cfg->queue_avail_hi) = 0;
-    PCI_REG32(&cfg->queue_used_lo) = (u32)vr->used;
+    PCI_REG32(&cfg->queue_used_lo) = used;
     PCI_REG32(&cfg->queue_used_hi) = 0;
 }
 
@@ -349,7 +354,7 @@ void virtio_pci_print_common_cfg(virtio_pci_hw_t *hw)
         if (qsize == 0) continue;
 
         u32 notify_off = virtio_pci_get_queue_notify_off(hw, i);
-        u32 vsize = virtio_vring_size(qsize);
+        u32 vsize = virtio_vring_size(qsize, 0);
         VLOG("queue[%d] qsize: 0x%08x, vsize: 0x%08x, notify_off: 0x%08x\n", i, qsize, vsize, notify_off);
     }
     u64 features = virtio_pci_get_device_features(hw);

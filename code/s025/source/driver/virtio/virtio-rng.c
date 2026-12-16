@@ -23,8 +23,6 @@ static int virtio_rng_setup(void)
     // drop any bookkeeping left over from a previous (possibly wedged) run
     rng->done = 0;
     rng->irq_count = 0;
-    rng->used_idx = 0;
-    rng->avail_idx = 0;
 
     // reset device
     virtio_mmio_reset_device(base);
@@ -39,9 +37,10 @@ static int virtio_rng_setup(void)
     virtio_mmio_set_status(base, status);
 
     // negotiate features: only accept what this driver actually implements.
+    // RING_PACKED selects the packed ring layout below when offered.
     u64 device_features = virtio_mmio_get_host_features(base);
     printf("device features: 0x%016llx\n", device_features);
-    u64 features = (1ULL << VIRTIO_F_VERSION_1);
+    u64 features = (1ULL << VIRTIO_F_VERSION_1) | (1ULL << VIRTIO_F_RING_PACKED);
     features &= device_features;
     if (!(features & (1ULL << VIRTIO_F_VERSION_1))) {
         printf("virtio rng: VIRTIO_F_VERSION_1 not supported\n");
@@ -83,7 +82,8 @@ static int virtio_rng_setup(void)
     printf("queue_0 max size: %d\n", max);
     rng->qsize = qsize;
 
-    int r = virtio_vring_init(&rng->vr, gs_rng_buf, sizeof(gs_rng_buf), qsize, qnum);
+    int packed = (features & (1ULL << VIRTIO_F_RING_PACKED)) != 0;
+    int r = virtio_vring_init(&rng->vr, gs_rng_buf, sizeof(gs_rng_buf), qsize, qnum, packed);
     if (r) {
         printf("virtio_vring_init failed: %d\n", r);
         return r;
@@ -122,8 +122,7 @@ static void virtio_rng_abort(void)
 
     rng->done = 0;
     rng->irq_count = 0;
-    rng->used_idx = 0;
-    rng->avail_idx = 0;
+    virtio_vring_reset(&rng->vr);
 }
 
 int virtio_rng_init(u32 base)
@@ -159,19 +158,12 @@ static int virtio_rng_submit(u8 *buf, int len, int suppress_irq, int *idx0)
         return VIRTIO_E_ERROR;
     }
 
-    // polling reaps the used entry itself, so tell the device to stay quiet
-    virtio_vring_set_interrupt(&rng->vr, !suppress_irq);
-
-    int idx = rng->avail_idx++ % rng->vr.size;
-
-    // fill descriptor: rng buf
-    virtio_vring_fill_desc(rng->vr.desc + idx, (u32)buf, len,
-            VRING_DESC_F_WRITE, 0);
-
-    virtio_vring_add_avail(rng->vr.avail, idx, rng->vr.size);
+    u16 head = virtio_vring_head(&rng->vr);
+    struct vring_desc_info d = { (u64)(u32)buf, (u32)len, VRING_DESC_F_WRITE };
+    virtio_vring_add(&rng->vr, &d, 1, suppress_irq);
     virtio_mmio_set_notify(rng->base, 0);
 
-    *idx0 = idx;
+    *idx0 = head;
     return 0;
 }
 
@@ -204,9 +196,15 @@ int virtio_rng_read(u8 *buf, int len)
     }
 
     dsb();
-    int rlen = rng->vr.used->ring[rng->used_idx % rng->vr.size].len;
-    rng->used_idx += 1;
-    return rlen;
+    u32 id = 0, ulen = 0;
+    if (!virtio_vring_pop_used(&rng->vr, &id, &ulen)) {
+        return VIRTIO_E_ERROR;
+    }
+    if ((int)id != idx0) {
+        printf("virtio_rng_read: unexpected id %d (want %d)\n", (int)id, idx0);
+        return VIRTIO_E_ERROR;
+    }
+    return (int)ulen;
 }
 
 /*
@@ -222,11 +220,8 @@ int virtio_rng_read_poll(u8 *buf, int len)
         return VIRTIO_E_ERROR;
     }
 
-    // the device writes used->idx behind our back: force a re-read
-    volatile u16 *pusr_idx = &rng->vr.used->idx;
-
     u32 start = rdtime();
-    while (rng->used_idx == *pusr_idx) {
+    while (!virtio_vring_used_ready(&rng->vr)) {
         if (rdtime() - start > VIRTIO_TIMEOUT_TICKS) {
             printf("virtio_rng_read_poll: timeout, resetting device\n");
             if (virtio_rng_setup()) {
@@ -237,9 +232,15 @@ int virtio_rng_read_poll(u8 *buf, int len)
     }
 
     dsb();
-    int rlen = rng->vr.used->ring[rng->used_idx % rng->vr.size].len;
-    rng->used_idx += 1;
-    return rlen;
+    u32 id = 0, ulen = 0;
+    if (!virtio_vring_pop_used(&rng->vr, &id, &ulen)) {
+        return VIRTIO_E_ERROR;
+    }
+    if ((int)id != idx0) {
+        printf("virtio_rng_read_poll: unexpected id %d (want %d)\n", (int)id, idx0);
+        return VIRTIO_E_ERROR;
+    }
+    return (int)ulen;
 }
 
 int virtio_rng_intr(int irq)
@@ -251,7 +252,7 @@ int virtio_rng_intr(int irq)
     dsb();
 
     // only wake a waiter when there really is a completed request
-    if (rng->used_idx != rng->vr.used->idx) {
+    if (virtio_vring_used_ready(&rng->vr)) {
         rng->done = 1;
         rng->irq_count += 1;
     }

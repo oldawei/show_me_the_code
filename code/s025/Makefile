@@ -31,6 +31,14 @@ all: DIR $(BIN_NAME).elf
 DEBUG ?= 0
 DEBUG_STAMP = $(BUILD_DIR)/.debug-$(DEBUG)
 
+# make PACKED=1 offers VIRTIO_F_RING_PACKED on every virtio device, so the
+# driver negotiates the packed virtqueue layout instead of the split one
+ifeq ($(PACKED),1)
+VIRTIO_PACKED_OPT = ,packed=on
+else
+VIRTIO_PACKED_OPT =
+endif
+
 CFLAGS = ${ABI} -Wall -O2
 CFLAGS += -Werror -Wfatal-errors
 CFLAGS += -funroll-all-loops -fno-common
@@ -90,12 +98,12 @@ qemu: ${BIN_NAME}.elf $(BUILD_DIR)/flash.img $(BUILD_DIR)/blk.img
 	exec qemu-system-riscv32 -nographic -machine virt,aclint=on,aia=aplic-imsic -net none \
   		-chardev stdio,id=con,mux=on -serial chardev:con -smp 1 \
   		-global virtio-mmio.force-legacy=false \
-  		-device virtio-rng-pci,bus=pcie.0,addr=1 \
+  		-device virtio-rng-pci,bus=pcie.0,addr=1$(VIRTIO_PACKED_OPT) \
   		-drive file=$(BUILD_DIR)/blk.img,if=none,format=raw,id=x0 \
-  		-device virtio-blk-pci,drive=x0,bus=pcie.0,addr=2 \
+  		-device virtio-blk-pci,drive=x0,bus=pcie.0,addr=2$(VIRTIO_PACKED_OPT) \
   		-netdev tap,id=net0,ifname=tap0 \
   		-object filter-dump,id=net0,netdev=net0,file=$(BUILD_DIR)/packets.pcap \
-  		-device virtio-net-pci,netdev=net0,mac=02:ca:fe:f0:0d:01,bus=pcie.0,addr=3 \
+  		-device virtio-net-pci,netdev=net0,mac=02:ca:fe:f0:0d:01,bus=pcie.0,addr=3$(VIRTIO_PACKED_OPT) \
   		-mon chardev=con,mode=readline -bios ${BIN_NAME}.bin \
   		-drive if=pflash,file=$(BUILD_DIR)/flash.img,format=raw,index=1
 
@@ -104,12 +112,12 @@ qemu-socket: ${BIN_NAME}.elf $(BUILD_DIR)/flash.img $(BUILD_DIR)/blk.img
 	exec qemu-system-riscv32 -nographic -machine virt,aclint=on,aia=aplic-imsic -net none \
   		-chardev stdio,id=con,mux=on -serial chardev:con -smp 1 \
   		-global virtio-mmio.force-legacy=false \
-  		-device virtio-rng-pci,bus=pcie.0,addr=1 \
+  		-device virtio-rng-pci,bus=pcie.0,addr=1$(VIRTIO_PACKED_OPT) \
   		-drive file=$(BUILD_DIR)/blk.img,if=none,format=raw,id=x0 \
-  		-device virtio-blk-pci,drive=x0,bus=pcie.0,addr=2 \
+  		-device virtio-blk-pci,drive=x0,bus=pcie.0,addr=2$(VIRTIO_PACKED_OPT) \
   		-netdev socket,id=net0,listen=127.0.0.1:12345 \
   		-object filter-dump,id=net0,netdev=net0,file=$(BUILD_DIR)/packets.pcap \
-  		-device virtio-net-pci,netdev=net0,mac=02:ca:fe:f0:0d:01,bus=pcie.0,addr=3 \
+  		-device virtio-net-pci,netdev=net0,mac=02:ca:fe:f0:0d:01,bus=pcie.0,addr=3$(VIRTIO_PACKED_OPT) \
   		-mon chardev=con,mode=readline -bios ${BIN_NAME}.bin \
   		-drive if=pflash,file=$(BUILD_DIR)/flash.img,format=raw,index=1
 
@@ -119,12 +127,12 @@ qemu-mmio: ${BIN_NAME}.elf $(BUILD_DIR)/blk.img
 	exec qemu-system-riscv32 -nographic -machine virt,aclint=on,aia=aplic-imsic -smp 1 \
 		-chardev stdio,id=con,mux=on -serial chardev:con \
 		-global virtio-mmio.force-legacy=false \
-		-device virtio-rng-device,bus=virtio-mmio-bus.0 \
+		-device virtio-rng-device,bus=virtio-mmio-bus.0$(VIRTIO_PACKED_OPT) \
 		-drive file=$(BUILD_DIR)/blk.img,if=none,format=raw,id=x0 \
-		-device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.1 \
+		-device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.1$(VIRTIO_PACKED_OPT) \
 		-netdev tap,id=net0,ifname=tap0 \
 		-object filter-dump,id=net0,netdev=net0,file=$(BUILD_DIR)/packets.pcap \
-		-device virtio-net-device,netdev=net0,mac=02:ca:fe:f0:0d:01,bus=virtio-mmio-bus.2 \
+		-device virtio-net-device,netdev=net0,mac=02:ca:fe:f0:0d:01,bus=virtio-mmio-bus.2$(VIRTIO_PACKED_OPT) \
 		-mon chardev=con,mode=readline -bios ${BIN_NAME}.bin
 
 # same as qemu-mmio, but with a socket netdev back end
@@ -132,12 +140,12 @@ qemu-mmio-socket: ${BIN_NAME}.elf $(BUILD_DIR)/blk.img
 	exec qemu-system-riscv32 -nographic -machine virt,aclint=on,aia=aplic-imsic -smp 1 \
 		-chardev stdio,id=con,mux=on -serial chardev:con \
 		-global virtio-mmio.force-legacy=false \
-		-device virtio-rng-device,bus=virtio-mmio-bus.0 \
+		-device virtio-rng-device,bus=virtio-mmio-bus.0$(VIRTIO_PACKED_OPT) \
 		-drive file=$(BUILD_DIR)/blk.img,if=none,format=raw,id=x0 \
-		-device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.1 \
+		-device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.1$(VIRTIO_PACKED_OPT) \
 		-netdev socket,id=net0,listen=127.0.0.1:12345 \
 		-object filter-dump,id=net0,netdev=net0,file=$(BUILD_DIR)/packets.pcap \
-		-device virtio-net-device,netdev=net0,mac=02:ca:fe:f0:0d:01,bus=virtio-mmio-bus.2 \
+		-device virtio-net-device,netdev=net0,mac=02:ca:fe:f0:0d:01,bus=virtio-mmio-bus.2$(VIRTIO_PACKED_OPT) \
 		-mon chardev=con,mode=readline -bios ${BIN_NAME}.bin
 
 ${BIN_NAME}.elf: $(OBJS) qemu.lds Makefile
