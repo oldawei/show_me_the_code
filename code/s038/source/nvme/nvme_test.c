@@ -844,6 +844,27 @@ static int test_negative(void)
         nvme_write(1, g_nvme.nsze, 1, gs_test_buf) == 0) {
         return st_fail("out-of-range LBA accepted");
     }
+    /*
+     * MDTS: a request larger than 2^MDTS * (4 KiB << MPSMIN) must be
+     * rejected before it reaches the controller. Use a synthetic length
+     * that exceeds the limit but stays inside the namespace.
+     */
+    u32 max_xfer = nvme_mdts_bytes();
+    if (max_xfer != 0) {
+        u32 lba_size = g_nvme.lba_size;
+        u32 nlb = max_xfer / lba_size + 1u;   /* one block over the limit */
+        if ((u64)nlb <= g_nvme.nsze &&
+            nvme_read(1, 0, nlb, gs_test_buf) == 0) {
+            return st_fail("MDTS-exceeding transfer accepted");
+        }
+        if (!nvme_mdts_fits(max_xfer)) {
+            return st_fail("MDTS limit boundary rejected");
+        }
+        printf("nvme-selftest: mdts check ok (mdts=%u max transfer %u bytes)\n",
+               g_nvme.mdts, max_xfer);
+    } else {
+        printf("nvme-selftest: mdts check skipped (no limit)\n");
+    }
     printf("nvme-selftest: negative checks ok\n");
     return 0;
 }

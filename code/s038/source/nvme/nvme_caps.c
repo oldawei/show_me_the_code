@@ -178,8 +178,7 @@ static void show_identify_caps(void)
         "Persistent Event Log", "Supported Log Pages (2.0)"
     };
 
-    u32 max_xfer = g_nvme.mdts ?
-        (1u << (g_nvme.mdts - 1u)) * 4096u : 0;
+    u32 max_xfer = nvme_mdts_bytes();
     printf("Identify Controller capabilities:\n");
     printf("  VID/SSVID : 0x%04x/0x%04x  model \"%s\"  fw \"%s\"\n",
            g_nvme.vid, g_nvme.ssvid, g_nvme.mn, g_nvme.fr);

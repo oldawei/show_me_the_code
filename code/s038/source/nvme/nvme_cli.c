@@ -85,7 +85,7 @@ static int nvme_cmd_id_ctrl(int argc, char **argv)
     printf("ieee    : %02x%02x%02x\n", id->ieee[0], id->ieee[1], id->ieee[2]);
     printf("cmic    : 0x%02x\n", id->cmic);
     printf("mdts    : %u (max transfer %u bytes)\n", id->mdts,
-           id->mdts ? (1u << (id->mdts - 1)) * 4096u : 0);
+           nvme_mdts_bytes());
     printf("cntlid  : 0x%04x\n", id->cntlid);
     printf("ver     : 0x%08x\n", id->ver);
     printf("oacs    : 0x%04x\n", id->oacs);

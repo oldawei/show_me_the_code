@@ -526,6 +526,17 @@ int  nvme_admin_passthrough(const struct nvme_sqe *cmd, void *data,
 u32  nvme_lba_size(void);
 
 /*
+ * Maximum data transfer size in bytes derived from Identify MDTS and the
+ * controller's minimum memory page size (CAP.MPSMIN): 2^MDTS * (4096 <<
+ * MPSMIN). Returns 0 when MDTS is 0 (no limit). Capped at 0xffffffff.
+ */
+u32  nvme_mdts_bytes(void);
+
+/* Non-zero when a data transfer of len bytes is allowed by MDTS (always
+ * true when MDTS is 0 / no limit). */
+int  nvme_mdts_fits(u32 len);
+
+/*
  * Find the LBA format index whose block size equals bytes by re-reading
  * Identify Namespace for nsid 1. Returns the index (>= 0) or -1 if the
  * namespace does not offer that block size or identify fails.

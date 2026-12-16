@@ -56,7 +56,7 @@ https://github.com/oldawei/show_me_the_code
 | flush | 提交 Flush 命令并检查成功 |
 | write-zeroes / dsm | 控制器 ONCS bit3/bit2 不支持时打印 skipped；Write Zeroes 写入 4 块后清零中间 2 块，校验被清零块读回为零、范围外前后块数据不变，并测试 DEAC=1 变体及非法参数；DSM/deallocate 写入 4 块后以 2 个 range 下发 deallocate（AD=1），校验相邻未被释放的块数据不变（规范中 deallocate 为建议性操作，后端可能保留旧数据或返回零，不强制要求清零），再测试单块 `nvme_deallocate()` 封装及非法参数 |
 | msix | 检查 MSI-X 配置与投递：Admin 队列使用 vector 0（IRQ 128），I/O 队列使用 vector 1（IRQ 129），两个中断号不同；两个 table 项都指向 IMSIC（`0x24000000`）且未屏蔽，`msg_data` 分别等于各自的 IRQ；提交 Admin 命令（Identify）只使 `admin_irq_count` 递增、提交 I/O 命令（Flush）只使 `io_irq_count` 递增，互不串扰 |
-| negative checks | NULL 缓冲、非页对齐缓冲、nlb=0、越界 LBA 必须被驱动拒绝（不触碰设备） |
+| negative checks | NULL 缓冲、非页对齐缓冲、nlb=0、越界 LBA 必须被驱动拒绝（不触碰设备）；按 MDTS 计算最大传输大小（`2^MDTS × (4096 << CAP.MPSMIN)`，MDTS=0 无限制）并检查超过 MDTS 的请求被拒绝、边界值可通过 |
 | lba format / 4K LBA | 通过 Format NVM 在 512 与 4096 字节 LBA 之间切换（双向）；每次切换后重新 Identify 并校验缓存 LBA 大小与 `lbads`；执行单块读写（4K 时校验单块正好 1 页、PRP2 清零）、2 页多块读写（4K 时 2 块，校验 PRP2 指向第二页）、命名空间最后一块读写，以及越界 LBA 拒绝；最后恢复原始 LBA 格式 |
 
 QEMU 实测输出示例（位于 `nvme: controller ready` 之后）：
@@ -81,6 +81,7 @@ nvme-selftest: ioq irq ok (irq 129, io count 107 -> 108)
 nvme-selftest: 4096-byte LBA rw ok (4096 blocks)
 nvme-selftest: 512-byte LBA rw ok (32768 blocks)
 nvme-selftest: lba format switch ok (512 <-> 4096, restored 512)
+nvme-selftest: mdts check ok (mdts=7 max transfer 524288 bytes)
 nvme-selftest: negative checks ok
 nvme-selftest: all tests passed
 
@@ -211,7 +212,7 @@ NVMe 具体命令在 `source/nvme/nvme_cli.c` 中注册。支持命令名补全�
 
 4. **Identify Controller 能力字段**
    - `VID/SSVID`、型号、固件版本
-   - `MDTS`（最大传输大小，字节数）
+   - `MDTS`（最大传输大小，字节数 = `2^MDTS × (4096 << CAP.MPSMIN)`；`MDTS=0` 表示无限制）
    - `SQES`/`CQES`（队列项最小/最大字节数）
    - `NN`（命名空间数）、`MAXCMD`
    - `VWC`：易失写缓存
@@ -264,7 +265,7 @@ CSTS register: 0x00000001
   SHST    : 0 (no shutdown)
 Identify Controller capabilities:
   VID/SSVID : 0x1b36/0x1af4  model "QEMU NVMe Ctrl ..."  fw "9.2.4"
-  MDTS      : 7 (max transfer 262144 bytes)
+  MDTS      : 7 (max transfer 524288 bytes)
   SQES/CQES : 0x66/0x44 (SQ min 64 max 64, CQ min 16 max 16 bytes)
   NN        : 256 namespaces
   MAXCMD    : 0

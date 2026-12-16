@@ -581,6 +581,38 @@ u32 nvme_lba_size(void)
 }
 
 /*
+ * MDTS is in units of the minimum memory page size (CAP.MPSMIN) and is a
+ * power of two: max transfer = 2^MDTS * (4096 << MPSMIN). MDTS == 0 means
+ * no limit. Our driver only programs MPS(MPSMIN)=0 (4 KiB pages) but the
+ * CAP field is used here so the value is right on any controller.
+ */
+u32 nvme_mdts_bytes(void)
+{
+    if (g_nvme.mdts == 0) {
+        return 0;       /* no limit */
+    }
+    u32 mpsmin = (g_nvme.cap_hi >> 16) & 0xfu;
+    if (mpsmin > 10) {
+        mpsmin = 0;     /* sanity clamp: page size 4 KiB << mpsmin */
+    }
+    u64 page = 4096ULL << mpsmin;
+    u64 val = (1ULL << g_nvme.mdts) * page;
+    if (val == 0 || val > 0xffffffffULL) {
+        return 0xffffffffu;
+    }
+    return (u32)val;
+}
+
+int nvme_mdts_fits(u32 len)
+{
+    u32 max_xfer = nvme_mdts_bytes();
+    if (max_xfer == 0) {
+        return 1;
+    }
+    return len <= max_xfer;
+}
+
+/*
  * Return the LBA format index whose lbads gives the requested block size,
  * or -1 if the namespace does not offer it. Reads the namespace identify
  * fresh so it works after a Format NVM.
@@ -841,6 +873,9 @@ int nvme_admin_passthrough(const struct nvme_sqe *cmd, void *data,
         if (((u32)data & 0xfff) != 0) {
             return NVME_E_BAD_ARG;
         }
+        if (!nvme_mdts_fits(data_len)) {
+            return NVME_E_BAD_ARG;
+        }
         nvme_fill_prp((u64)(u32)data, data_len, &sqe);
     }
     return nvme_admin_submit(&sqe, result);
@@ -860,6 +895,9 @@ int nvme_read(u32 nsid, u64 lba, u32 nlb, void *buf)
     }
     u32 len = (u32)len64;
     if (lba + nlb > g_nvme.nsze) {
+        return NVME_E_BAD_ARG;
+    }
+    if (!nvme_mdts_fits(len)) {
         return NVME_E_BAD_ARG;
     }
     struct nvme_sqe sqe;
@@ -889,6 +927,9 @@ int nvme_write(u32 nsid, u64 lba, u32 nlb, const void *buf)
     }
     u32 len = (u32)len64;
     if (lba + nlb > g_nvme.nsze) {
+        return NVME_E_BAD_ARG;
+    }
+    if (!nvme_mdts_fits(len)) {
         return NVME_E_BAD_ARG;
     }
     struct nvme_sqe sqe;
@@ -1027,6 +1068,9 @@ int nvme_io_passthrough(u32 nsid, u8 opcode, u64 lba, u16 nlb,
     sqe.cdw12 = nlb ? ((u32)(nlb - 1u) & 0xffffu) : 0;
     if (data && data_len) {
         if (((u32)data & 0xfff) != 0) {
+            return NVME_E_BAD_ARG;
+        }
+        if (!nvme_mdts_fits(data_len)) {
             return NVME_E_BAD_ARG;
         }
         if (nvme_fill_io_data((u64)(u32)data, data_len, &sqe)) {
