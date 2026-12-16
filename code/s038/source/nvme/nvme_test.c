@@ -236,6 +236,139 @@ static int test_rw_multi_and_prp(void)
     return 0;
 }
 
+/*
+ * 4b. SGL tests for the I/O queue.
+ *
+ * Requires the controller to advertise SGLS bit0 (NVM command set SGL
+ * support). In SGL single mode the SQE carries PSDT=SGL and SGL1 is a Data
+ * Block descriptor covering the whole transfer; in SGL segment mode SGL1 is
+ * a Last Segment descriptor pointing at a 4 KiB segment page with one Data
+ * Block descriptor per 4 KiB page. Both modes must move the same bytes as
+ * PRP and leave the SGL bookkeeping consistent.
+ */
+static int test_sgl(void)
+{
+    const u32 lba_size = g_nvme.lba_size;
+
+    if (!nvme_sgl_supported()) {
+        printf("nvme-selftest: sgl not supported by controller (sgls=0x%08x), skipped\n",
+               g_nvme.sgls);
+        return 0;
+    }
+
+    /* --- single Data Block descriptor in SQE SGL1 (8 KiB = 2 pages) --- */
+    {
+        const u32 nlb = (8 * 1024) / lba_size;
+        const u32 lba = 48;
+        const u32 len = nlb * lba_size;
+        if (nvme_set_sgl_mode(NVME_SGL_SINGLE)) {
+            return st_fail("set sgl single mode");
+        }
+        fill_pattern(gs_test_buf, len, 0x91);
+        memset(gs_test_buf2, 0, len);
+
+        int rc = nvme_write(1, lba, nlb, gs_test_buf);
+        if (rc) {
+            printf("nvme-selftest: sgl-single write failed rc=%d status=0x%04x (%s)\n",
+                   rc, g_nvme.last_status, nvme_status_str(g_nvme.last_status));
+            return st_fail("sgl single write");
+        }
+        if (g_nvme.last_psdt != NVME_SQE_PSDT_SGL) {
+            return st_fail("sgl single write: PSDT not SGL");
+        }
+        if (g_nvme.sgl_last_addr != (u64)(u32)gs_test_buf ||
+            g_nvme.sgl_last_len != len || g_nvme.sgl_last_descs != 1) {
+            printf("nvme-selftest: sgl-single desc addr=0x%08x len=%u descs=%u\n",
+                   (u32)g_nvme.sgl_last_addr, g_nvme.sgl_last_len,
+                   g_nvme.sgl_last_descs);
+            return st_fail("sgl single descriptor mismatch");
+        }
+
+        rc = nvme_read(1, lba, nlb, gs_test_buf2);
+        if (rc) {
+            printf("nvme-selftest: sgl-single read failed rc=%d status=0x%04x (%s)\n",
+                   rc, g_nvme.last_status, nvme_status_str(g_nvme.last_status));
+            return st_fail("sgl single read");
+        }
+        if (g_nvme.last_psdt != NVME_SQE_PSDT_SGL ||
+            g_nvme.sgl_last_addr != (u64)(u32)gs_test_buf2 ||
+            g_nvme.sgl_last_len != len) {
+            return st_fail("sgl single read: descriptor mismatch");
+        }
+        if (verify_pattern(gs_test_buf2, len, 0x91)) {
+            return st_fail("sgl single data mismatch");
+        }
+        printf("nvme-selftest: sgl single rw ok (%u bytes, 1 data block desc)\n",
+               len);
+    }
+
+    /* --- SQE SGL1 = Last Segment -> segment page with per-page entries --- */
+    {
+        const u32 nlb = (16 * 1024) / lba_size;
+        const u32 lba = 64;
+        const u32 len = nlb * lba_size;
+        const u32 pages = (len + 4095u) / 4096u;
+        if (nvme_set_sgl_mode(NVME_SGL_SEGMENT)) {
+            return st_fail("set sgl segment mode");
+        }
+        fill_pattern(gs_test_buf, len, 0x42);
+        memset(gs_test_buf2, 0, len);
+
+        int rc = nvme_write(1, lba, nlb, gs_test_buf);
+        if (rc) {
+            printf("nvme-selftest: sgl-segment write failed rc=%d status=0x%04x (%s)\n",
+                   rc, g_nvme.last_status, nvme_status_str(g_nvme.last_status));
+            return st_fail("sgl segment write");
+        }
+        if (g_nvme.last_psdt != NVME_SQE_PSDT_SGL) {
+            return st_fail("sgl segment write: PSDT not SGL");
+        }
+        if (g_nvme.sgl_last_descs != pages ||
+            g_nvme.sgl_last_seg_addr == 0 ||
+            (g_nvme.sgl_last_seg_addr & 0xfff) != 0 ||
+            g_nvme.sgl_last_seg_len != pages * 16u) {
+            printf("nvme-selftest: sgl-segment seg=0x%08x len=%u descs=%u\n",
+                   (u32)g_nvme.sgl_last_seg_addr,
+                   (u32)g_nvme.sgl_last_seg_len, g_nvme.sgl_last_descs);
+            return st_fail("sgl segment descriptor mismatch");
+        }
+        for (u32 i = 0; i < pages && i < 8; ++i) {
+            u64 want_addr = (u64)(u32)gs_test_buf + (u64)i * 4096u;
+            if (g_nvme.sgl_last_ent_addr[i] != want_addr ||
+                g_nvme.sgl_last_ent_len[i] != 4096u) {
+                printf("nvme-selftest: sgl-seg[%u] 0x%08x/%u != 0x%08x/4096\n",
+                       i, (u32)g_nvme.sgl_last_ent_addr[i],
+                       g_nvme.sgl_last_ent_len[i], (u32)want_addr);
+                return st_fail("sgl segment entry mismatch");
+            }
+        }
+
+        rc = nvme_read(1, lba, nlb, gs_test_buf2);
+        if (rc) {
+            printf("nvme-selftest: sgl-segment read failed rc=%d status=0x%04x (%s)\n",
+                   rc, g_nvme.last_status, nvme_status_str(g_nvme.last_status));
+            return st_fail("sgl segment read");
+        }
+        if (g_nvme.last_psdt != NVME_SQE_PSDT_SGL ||
+            g_nvme.sgl_last_descs != pages ||
+            g_nvme.sgl_last_addr != (u64)(u32)gs_test_buf2) {
+            return st_fail("sgl segment read: descriptor mismatch");
+        }
+        if (verify_pattern(gs_test_buf2, len, 0x42)) {
+            return st_fail("sgl segment data mismatch");
+        }
+        printf("nvme-selftest: sgl segment rw ok (%u bytes, %u segment descs)\n",
+               len, pages);
+    }
+
+    /* restore PRP mode for the remaining tests */
+    if (nvme_set_sgl_mode(NVME_SGL_OFF)) {
+        return st_fail("restore prp mode");
+    }
+    printf("nvme-selftest: sgl usage ok (single -> SGL1 data block, segment -> last segment + per-page data blocks)\n");
+    return 0;
+}
+
 /* 5. queue wrap-around: more commands than NVME_IO_QUEUE_DEPTH */
 static int test_queue_wrap(void)
 {
@@ -405,6 +538,9 @@ int nvme_selftest(void)
         return -1;
     }
     if (test_rw_multi_and_prp()) {
+        return -1;
+    }
+    if (test_sgl()) {
         return -1;
     }
     if (test_queue_wrap()) {

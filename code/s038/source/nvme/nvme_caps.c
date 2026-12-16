@@ -194,6 +194,10 @@ static void show_identify_caps(void)
     printf("  VWC       : 0x%02x (%s)\n", g_nvme.vwc,
            (g_nvme.vwc & 1) ? "volatile write cache present" : "no VWC");
     printf("  AWUN/AWUPF: %u/%u (atomic write unit)\n", g_nvme.awun, g_nvme.awupf);
+    printf("  SGLS      : 0x%08x (%s)  driver ioq mode: %s\n",
+           g_nvme.sgls,
+           (g_nvme.sgls & NVME_SGLS_SGL_SUPPORTED) ? "SGL supported" : "SGL not supported",
+           nvme_sgl_mode_str(g_nvme.sgl_mode));
     print_bit_list("ONCS", g_nvme.oncs, oncs_names, 8);
     if (g_nvme.oncs & 0xff00u) {
         printf("  %-10s  0x%04x\n", "ONCS hi", g_nvme.oncs & 0xff00u);

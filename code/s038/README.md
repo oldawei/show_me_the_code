@@ -51,6 +51,7 @@ https://github.com/oldawei/show_me_the_code
 | 2-page rw + PRP | 8 KiB 写/读（16×512B），检查 PRP1=缓冲地址，PRP2 直接等于第二个 4 KiB 页（非 PRP 列表） |
 | 4-page rw + PRP list | 16 KiB 写/读（32×512B），检查 PRP2 指向页对齐的 PRP 列表，且列表各项依次为 `PRP1 + n*4096` |
 | single-page PRP | 单页传输时 PRP2 必须为 0（由 `nvme_fill_prp()` 记录到 `g_nvme.prp_last_*` 供检查） |
+| SGL | 要求控制器 Identify SGLS bit0 置位（QEMU 为 1，不支持时打印 skipped）；依次测试：single 模式（8 KiB，SQE 的 PSDT=SGL、SGL1 为单个 Data Block 描述符覆盖整段）、segment 模式（16 KiB，SGL1 为 Last Segment 指向页对齐段页，段页内每 4 KiB 一个 Data Block 描述符）写读往返并校验数据及 SGL 描述符内容；最后恢复 PRP 模式 |
 | queue wrap | 连续 98 条命令（> 队列深度 16 的三倍），验证 I/O SQ/CQ 回绕和 phase tag 翻转后数据仍正确 |
 | flush | 提交 Flush 命令并检查成功 |
 | msix | 检查 MSI-X 配置与投递：Admin 队列使用 vector 0（IRQ 128），I/O 队列使用 vector 1（IRQ 129），两个中断号不同；两个 table 项都指向 IMSIC（`0x24000000`）且未屏蔽，`msg_data` 分别等于各自的 IRQ；提交 Admin 命令（Identify）只使 `admin_irq_count` 递增、提交 I/O 命令（Flush）只使 `io_irq_count` 递增，互不串扰 |
@@ -65,6 +66,9 @@ nvme-selftest: single-block rw ok (lba 0, 512 bytes)
 nvme-selftest: 2-page rw ok (16 LBAs = 8192 bytes, prp2 0x8010c000)
 nvme-selftest: 4-page rw ok (32 LBAs = 16384 bytes, prp2 list 0x80104000)
 nvme-selftest: prp usage ok (1 page -> prp2 clear, 2 pages -> prp2=page2, >2 pages -> prp list)
+nvme-selftest: sgl single rw ok (8192 bytes, 1 data block desc)
+nvme-selftest: sgl segment rw ok (16384 bytes, 4 segment descs)
+nvme-selftest: sgl usage ok (single -> SGL1 data block, segment -> last segment + per-page data blocks)
 nvme-selftest: queue wrap ok (98 commands > depth 16)
 nvme-selftest: flush ok
 nvme-selftest: msix config ok (pos 0x20040 admin irq 128, io irq 129, table 0x40002000 -> imsic 0x24000000)
@@ -95,6 +99,23 @@ MSI-X 说明：
 PRP 规则说明（NVMe 规范）：传输不超过 4 KiB 时只用 PRP1；跨 2 页时 PRP2 直接
 指向第二页；跨 3 页及以上时 PRP2 指向 PRP 列表页，列表第 0 项为第三页地址。
 
+SGL 支持说明（I/O 队列）：
+
+- 控制器在 Identify Controller 的 SGLS 字段 bit0 声明支持 NVM 命令集的 SGL
+  （QEMU 9.2.4 的值为 `0x00080001`）；驱动缓存为 `g_nvme.sgls`，`id-ctrl`/`caps`
+  中会打印；
+- I/O 数据路径（`nvme_read`/`nvme_write`/`nvme_io_passthrough`）通过
+  `nvme_fill_io_data()` 选择 PRP 或 SGL：SGL 模式下 SQE byte1 的 PSDT（bits 7:6）
+  置为 01b，16 字节 SGL1 描述符与 prp1/prp2 字段重叠（描述符格式：addr 8B、len 4B、
+  rsvd 3B、type 1B，其中 type 的高 4 位为描述符类型、低 4 位为子类型）；
+- 支持两种 SGL 模式（`g_nvme.sgl_mode`，可用 CLI `sgl` 命令切换）：
+  - `single`：SGL1 直接是 Data Block 描述符（type 0x0），覆盖整个传输缓冲；
+  - `segment`：SGL1 是 Last Segment 描述符（type 0x3）指向一个 4 KiB 对齐的段页，
+    段页内每 4 KiB 一个 Data Block 描述符，最后一项按剩余长度填写；
+- 最近一次 SGL 配置记录在 `g_nvme.sgl_last_*`（地址/长度/描述符数/段页地址/
+  段页长度及前 8 个描述符项），供自检检查；`last_psdt` 记录最后一次 I/O SQE 的
+  PSDT 位。
+
 若未插入 `-device nvme`，`nvme_init()` 返回 `NVME_E_NO_DEV(-3)`，跳过自检，
 仍进入 CLI 以便查看 `list` 等命令提示 "No NVMe devices found"。
 
@@ -120,6 +141,7 @@ NVMe 具体命令在 `source/nvme/nvme_cli.c` 中注册。支持命令名补全�
 | `read <lba> [nlb]` | 读取逻辑块（LBA 以当前 LBA 大小为单位，最多 128 块） |
 | `write <lba> [nlb] [pattern]` | 写入逻辑块，数据为 pattern+i 的递增字节 |
 | `flush [nsid]` | Flush 命令 |
+| `sgl [off\|single\|segment]` | 查看或切换 I/O 队列数据指针模式：PRP 或 SGL（不支持 SGL 时提示失败） |
 | `admin-passthru <op> [nsid] [cdw10..15] [data_len]` | 通用 Admin 命令 |
 | `io-passthru <op> <nsid> <lba> [nlb] [data_len]` | 通用 NVM I/O 命令 |
 | `reset` | 正常关机后重新初始化控制器 |

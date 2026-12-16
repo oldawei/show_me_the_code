@@ -94,6 +94,8 @@ static int nvme_cmd_id_ctrl(int argc, char **argv)
     printf("awun    : %u\n", id->awun);
     printf("awupf   : %u\n", id->awupf);
     printf("nvscc   : %u\n", id->nvscc);
+    printf("sgls    : 0x%08x (%s)\n", id->sgls,
+           (id->sgls & NVME_SGLS_SGL_SUPPORTED) ? "SGL supported" : "SGL not supported");
     return 0;
 }
 
@@ -651,6 +653,36 @@ static int nvme_cmd_reset(int argc, char **argv)
     return 0;
 }
 
+static int nvme_cmd_sgl(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("sgl mode: %s (supported=%d)\n",
+               nvme_sgl_mode_str(nvme_get_sgl_mode()),
+               nvme_sgl_supported());
+        printf("usage: sgl <off|single|segment>\n");
+        return 0;
+    }
+    int mode;
+    if (strcmp(argv[1], "off") == 0 || strcmp(argv[1], "prp") == 0) {
+        mode = NVME_SGL_OFF;
+    } else if (strcmp(argv[1], "single") == 0) {
+        mode = NVME_SGL_SINGLE;
+    } else if (strcmp(argv[1], "segment") == 0) {
+        mode = NVME_SGL_SEGMENT;
+    } else {
+        printf("sgl: unknown mode '%s' (off|single|segment)\n", argv[1]);
+        return -1;
+    }
+    int rc = nvme_set_sgl_mode(mode);
+    if (rc) {
+        printf("sgl: cannot select %s (rc=%d, sgls=0x%08x)\n",
+               argv[1], rc, g_nvme.sgls);
+        return -1;
+    }
+    printf("sgl mode set to %s\n", nvme_sgl_mode_str(mode));
+    return 0;
+}
+
 static int nvme_cmd_selftest(int argc, char **argv)
 {
     u64 nsid = 1;
@@ -689,6 +721,8 @@ static const struct cli_command gs_nvme_cli_cmds[] = {
     { "read",          "read <lba> [nlb]", nvme_cmd_read },
     { "write",         "write <lba> [nlb] [pattern]", nvme_cmd_write },
     { "flush",         "flush [nsid]", nvme_cmd_flush },
+    { "sgl",           "sgl [off|single|segment] show or select I/O SGL mode",
+                        nvme_cmd_sgl },
     { "admin-passthru","admin-passthru <opcode> [nsid] [cdw10..15] [data_len]",
                         nvme_cmd_admin_passthru },
     { "io-passthru",   "io-passthru <opcode> <nsid> <lba> [nlb] [data_len]",

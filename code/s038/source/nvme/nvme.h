@@ -68,6 +68,29 @@
 #define NVME_IO_WRITE_ZEROES    0x08
 #define NVME_IO_DATASET_MGMT    0x09
 
+/* SQE byte 1 (flags): PSDT bits 7:6 select PRP vs SGL data pointer */
+#define NVME_SQE_PSDT_MASK      (3u << 6)
+#define NVME_SQE_PSDT_PRP       (0u << 6)
+#define NVME_SQE_PSDT_SGL       (1u << 6)
+
+/* SGL descriptor type (high nibble of descriptor byte 15) */
+#define NVME_SGL_TYPE_DATA_BLOCK    0x0
+#define NVME_SGL_TYPE_BIT_BUCKET    0x1
+#define NVME_SGL_TYPE_SEGMENT       0x2
+#define NVME_SGL_TYPE_LAST_SEGMENT  0x3
+#define NVME_SGL_TYPE_SHIFT         4
+#define NVME_SGL_TYPE_CODE(t)       ((u8)((t) << NVME_SGL_TYPE_SHIFT))
+
+/* Identify Controller SGLS: bit0 SGL supported for NVM command set */
+#define NVME_SGLS_SGL_SUPPORTED     (1u << 0)
+
+/* Driver SGL modes for the I/O queue */
+enum nvme_sgl_mode {
+    NVME_SGL_OFF        = 0,    /* use PRP */
+    NVME_SGL_SINGLE     = 1,    /* one Data Block descriptor in SQE SGL1 */
+    NVME_SGL_SEGMENT    = 2,    /* SQE SGL1 -> Last Segment with per-page DBs */
+};
+
 /* Identify CNS values */
 #define NVME_ID_CNS_NS          0x00
 #define NVME_ID_CNS_CTRL        0x01
@@ -134,6 +157,14 @@ struct nvme_sqe {
 /* One 4 KiB PRP list page: entries point at 4 KiB pages */
 struct nvme_prp_list {
     u64 entries[512];
+} __attribute__((packed));
+
+/* Scatter-Gather List descriptor (NVMe 1.4, format 0): 16 bytes */
+struct nvme_sgl_desc {
+    u64 addr;
+    u32 len;
+    u8  rsvd[3];
+    u8  type;
 } __attribute__((packed));
 
 /* Identify controller (NVMe 1.4; total 4096 bytes) */
@@ -263,6 +294,18 @@ struct nvme_dev {
     u8   elpe;
     u8   frmw;
     u8   fna;
+    u32  sgls;          /* Identify SGLS: bit0 SGL supported */
+
+    /* SGL state / last SGL setup recorded by nvme_fill_sgl() */
+    int  sgl_mode;      /* enum nvme_sgl_mode */
+    u8   last_psdt;     /* PSDT bits of the last I/O SQE */
+    u64  sgl_last_addr;
+    u32  sgl_last_len;
+    u32  sgl_last_descs;
+    u64  sgl_last_seg_addr;
+    u64  sgl_last_seg_len;
+    u64  sgl_last_ent_addr[8];
+    u32  sgl_last_ent_len[8];
 
     /* cached namespace 1 identity */
     u64  nsze;
@@ -303,6 +346,12 @@ int  nvme_admin_irq_handler(int irq);
 int  nvme_io_irq_handler(int irq);
 /* Print controller capabilities (CAP/CC/CSTS/Identify/supported commands) */
 void nvme_show_caps(void);
+
+/* SGL support for the I/O queue */
+int  nvme_sgl_supported(void);
+int  nvme_set_sgl_mode(int mode);
+int  nvme_get_sgl_mode(void);
+const char *nvme_sgl_mode_str(int mode);
 
 /* Admin interface */
 int  nvme_identify(u8 cns, u32 nsid, void *buf);

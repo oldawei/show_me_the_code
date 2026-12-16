@@ -20,6 +20,8 @@ static u8  gs_acq_mem[4096] __attribute__((aligned(4096)));
 static u8  gs_iosq_mem[4096] __attribute__((aligned(4096)));
 static u8  gs_iocq_mem[4096] __attribute__((aligned(4096)));
 static u64 gs_prp_list[512] __attribute__((aligned(4096)));
+/* One 4 KiB SGL segment page (holds up to 256 16-byte descriptors) */
+static u8  gs_sgl_seg[4096] __attribute__((aligned(4096)));
 
 static struct nvme_sqe      *asq(void) { return (struct nvme_sqe *)gs_asq_mem; }
 static struct nvme_completion *acq(void) { return (struct nvme_completion *)gs_acq_mem; }
@@ -187,6 +189,7 @@ static void nvme_fill_prp(u64 addr, u32 len, struct nvme_sqe *sqe)
 {
     sqe->prp1 = 0;
     sqe->prp2 = 0;
+    sqe->flags = (u8)(sqe->flags & ~NVME_SQE_PSDT_MASK);
 
     u32 pages = (len == 0 || addr == 0) ? 0 : (len + 4095u) / 4096u;
     if (pages == 0) {
@@ -223,6 +226,150 @@ static void nvme_fill_prp(u64 addr, u32 len, struct nvme_sqe *sqe)
         g_nvme.prp_last_list[i] =
             (pages > 2 && i + 1u < pages) ? gs_prp_list[i] : 0;
     }
+}
+
+int nvme_sgl_supported(void)
+{
+    return (g_nvme.sgls & NVME_SGLS_SGL_SUPPORTED) != 0;
+}
+
+const char *nvme_sgl_mode_str(int mode)
+{
+    switch (mode) {
+    case NVME_SGL_OFF: return "prp";
+    case NVME_SGL_SINGLE: return "sgl-single";
+    case NVME_SGL_SEGMENT: return "sgl-segment";
+    default: return "unknown";
+    }
+}
+
+int nvme_get_sgl_mode(void)
+{
+    return g_nvme.sgl_mode;
+}
+
+int nvme_set_sgl_mode(int mode)
+{
+    if (mode != NVME_SGL_OFF && mode != NVME_SGL_SINGLE &&
+        mode != NVME_SGL_SEGMENT) {
+        return NVME_E_BAD_ARG;
+    }
+    if (mode != NVME_SGL_OFF && !nvme_sgl_supported()) {
+        return NVME_E_ERROR;
+    }
+    g_nvme.sgl_mode = mode;
+    return NVME_OK;
+}
+
+/*
+ * Program the SQE data pointer. SGL is used for I/O commands when the
+ * controller advertises SGL support and g_nvme.sgl_mode selects a mode:
+ *  - SINGLE:  one Data Block descriptor in SQE SGL1 covering the transfer
+ *  - SEGMENT: SQE SGL1 is a Last Segment descriptor pointing at a 4 KiB SGL
+ *             segment page with one Data Block descriptor per 4 KiB page
+ * The SGL1 descriptor overlaps the 16-byte prp1/prp2 area of the SQE.
+ */
+static int nvme_fill_sgl(u64 addr, u32 len, struct nvme_sqe *sqe, int mode)
+{
+    struct nvme_sgl_desc *sgl1 = (struct nvme_sgl_desc *)&sqe->prp1;
+
+    sqe->prp1 = 0;
+    sqe->prp2 = 0;
+    sqe->flags = (u8)((sqe->flags & ~NVME_SQE_PSDT_MASK) |
+                      NVME_SQE_PSDT_SGL);
+
+    if (len == 0 || addr == 0) {
+        sgl1->addr = 0;
+        sgl1->len = 0;
+        sgl1->rsvd[0] = 0; sgl1->rsvd[1] = 0; sgl1->rsvd[2] = 0;
+        sgl1->type = NVME_SGL_TYPE_CODE(NVME_SGL_TYPE_DATA_BLOCK);
+        g_nvme.sgl_last_addr = 0;
+        g_nvme.sgl_last_len = 0;
+        g_nvme.sgl_last_descs = 0;
+        g_nvme.sgl_last_seg_addr = 0;
+        g_nvme.sgl_last_seg_len = 0;
+        for (int i = 0; i < 8; ++i) {
+            g_nvme.sgl_last_ent_addr[i] = 0;
+            g_nvme.sgl_last_ent_len[i] = 0;
+        }
+        return NVME_OK;
+    }
+
+    if (mode == NVME_SGL_SINGLE) {
+        sgl1->addr = addr;
+        sgl1->len = len;
+        sgl1->rsvd[0] = 0; sgl1->rsvd[1] = 0; sgl1->rsvd[2] = 0;
+        sgl1->type = NVME_SGL_TYPE_CODE(NVME_SGL_TYPE_DATA_BLOCK);
+        g_nvme.sgl_last_addr = addr;
+        g_nvme.sgl_last_len = len;
+        g_nvme.sgl_last_descs = 1;
+        g_nvme.sgl_last_seg_addr = 0;
+        g_nvme.sgl_last_seg_len = 0;
+        for (int i = 0; i < 8; ++i) {
+            g_nvme.sgl_last_ent_addr[i] = (i == 0) ? addr : 0;
+            g_nvme.sgl_last_ent_len[i] = (i == 0) ? len : 0;
+        }
+        return NVME_OK;
+    }
+
+    if (mode != NVME_SGL_SEGMENT) {
+        return NVME_E_BAD_ARG;
+    }
+
+    u32 pages = (len + 4095u) / 4096u;
+    if (pages > sizeof(gs_sgl_seg) / sizeof(struct nvme_sgl_desc)) {
+        return NVME_E_BAD_ARG;
+    }
+    volatile struct nvme_sgl_desc *seg =
+        (volatile struct nvme_sgl_desc *)gs_sgl_seg;
+    for (u32 i = 0; i < pages; ++i) {
+        u32 chunk = len - i * 4096u;
+        if (chunk > 4096u) {
+            chunk = 4096u;
+        }
+        seg[i].addr = addr + (u64)i * 4096u;
+        seg[i].len = chunk;
+        seg[i].rsvd[0] = 0; seg[i].rsvd[1] = 0; seg[i].rsvd[2] = 0;
+        seg[i].type = NVME_SGL_TYPE_CODE(NVME_SGL_TYPE_DATA_BLOCK);
+    }
+    dsb();
+
+    sgl1->addr = (u64)(u32)gs_sgl_seg;
+    sgl1->len = pages * sizeof(struct nvme_sgl_desc);
+    sgl1->rsvd[0] = 0; sgl1->rsvd[1] = 0; sgl1->rsvd[2] = 0;
+    sgl1->type = NVME_SGL_TYPE_CODE(NVME_SGL_TYPE_LAST_SEGMENT);
+
+    g_nvme.sgl_last_addr = addr;
+    g_nvme.sgl_last_len = len;
+    g_nvme.sgl_last_descs = pages;
+    g_nvme.sgl_last_seg_addr = (u64)(u32)gs_sgl_seg;
+    g_nvme.sgl_last_seg_len = pages * sizeof(struct nvme_sgl_desc);
+    for (u32 i = 0; i < 8; ++i) {
+        if (i < pages) {
+            g_nvme.sgl_last_ent_addr[i] = seg[i].addr;
+            g_nvme.sgl_last_ent_len[i] = seg[i].len;
+        } else {
+            g_nvme.sgl_last_ent_addr[i] = 0;
+            g_nvme.sgl_last_ent_len[i] = 0;
+        }
+    }
+    return NVME_OK;
+}
+
+/*
+ * Fill the data pointer for an I/O command: PRP (default) or SGL when the
+ * configured mode asks for it and the controller supports SGL.
+ */
+static int nvme_fill_io_data(u64 addr, u32 len, struct nvme_sqe *sqe)
+{
+    if (g_nvme.sgl_mode != NVME_SGL_OFF && nvme_sgl_supported()) {
+        int rc = nvme_fill_sgl(addr, len, sqe, g_nvme.sgl_mode);
+        g_nvme.last_psdt = (u8)(sqe->flags & NVME_SQE_PSDT_MASK);
+        return rc;
+    }
+    nvme_fill_prp(addr, len, sqe);
+    g_nvme.last_psdt = (u8)(sqe->flags & NVME_SQE_PSDT_MASK);
+    return NVME_OK;
 }
 
 static int nvme_wait_cqe(volatile struct nvme_completion *cq, u16 *head,
@@ -386,6 +533,7 @@ static void nvme_cache_ctrl(const struct nvme_id_ctrl *id)
     g_nvme.elpe = id->elpe;
     g_nvme.frmw = id->frmw;
     g_nvme.fna = id->fna;
+    g_nvme.sgls = id->sgls;
 }
 
 static void nvme_cache_ns(const struct nvme_id_ns *id)
@@ -638,7 +786,9 @@ int nvme_read(u32 nsid, u64 lba, u32 nlb, void *buf)
     sqe.cdw10 = (u32)(lba & 0xffffffffu);
     sqe.cdw11 = (u32)(lba >> 32);
     sqe.cdw12 = (nlb - 1u) & 0xffffu;
-    nvme_fill_prp((u64)(u32)buf, len, &sqe);
+    if (nvme_fill_io_data((u64)(u32)buf, len, &sqe)) {
+        return NVME_E_BAD_ARG;
+    }
     return nvme_io_submit(&sqe, NULL);
 }
 
@@ -658,7 +808,9 @@ int nvme_write(u32 nsid, u64 lba, u32 nlb, const void *buf)
     sqe.cdw10 = (u32)(lba & 0xffffffffu);
     sqe.cdw11 = (u32)(lba >> 32);
     sqe.cdw12 = (nlb - 1u) & 0xffffu;
-    nvme_fill_prp((u64)(u32)buf, len, &sqe);
+    if (nvme_fill_io_data((u64)(u32)buf, len, &sqe)) {
+        return NVME_E_BAD_ARG;
+    }
     return nvme_io_submit(&sqe, NULL);
 }
 
@@ -685,7 +837,9 @@ int nvme_io_passthrough(u32 nsid, u8 opcode, u64 lba, u16 nlb,
         if (((u32)data & 0xfff) != 0) {
             return NVME_E_BAD_ARG;
         }
-        nvme_fill_prp((u64)(u32)data, data_len, &sqe);
+        if (nvme_fill_io_data((u64)(u32)data, data_len, &sqe)) {
+            return NVME_E_BAD_ARG;
+        }
     }
     return nvme_io_submit(&sqe, result);
 }
