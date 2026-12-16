@@ -230,7 +230,24 @@ static void nvme_fill_prp(u64 addr, u32 len, struct nvme_sqe *sqe)
 
 int nvme_sgl_supported(void)
 {
-    return (g_nvme.sgls & NVME_SGLS_SGL_SUPPORTED) != 0;
+    u32 nvm = g_nvme.sgls & NVME_SGLS_NVM_MASK;
+    return nvm == NVME_SGLS_NVM_SUPPORTED ||
+           nvm == NVME_SGLS_NVM_DWORD_ALIGNED;
+}
+
+u32 nvme_sgl_nvm_mode(void)
+{
+    return g_nvme.sgls & NVME_SGLS_NVM_MASK;
+}
+
+int nvme_sgl_bitbucket_supported(void)
+{
+    return (g_nvme.sgls & NVME_SGLS_BITBUCKET) != 0;
+}
+
+int nvme_sgl_keyed_supported(void)
+{
+    return (g_nvme.sgls & NVME_SGLS_KEYED_SGL) != 0;
 }
 
 const char *nvme_sgl_mode_str(int mode)

@@ -193,10 +193,31 @@ static void show_identify_caps(void)
     printf("  VWC       : 0x%02x (%s)\n", g_nvme.vwc,
            (g_nvme.vwc & 1) ? "volatile write cache present" : "no VWC");
     printf("  AWUN/AWUPF: %u/%u (atomic write unit)\n", g_nvme.awun, g_nvme.awupf);
-    printf("  SGLS      : 0x%08x (%s)  driver ioq mode: %s\n",
-           g_nvme.sgls,
-           (g_nvme.sgls & NVME_SGLS_SGL_SUPPORTED) ? "SGL supported" : "SGL not supported",
-           nvme_sgl_mode_str(g_nvme.sgl_mode));
+    printf("  SGLS      : 0x%08x  driver ioq mode: %s\n",
+           g_nvme.sgls, nvme_sgl_mode_str(g_nvme.sgl_mode));
+    printf("    NVM SGL : %02ub (%s)\n",
+           nvme_sgl_nvm_mode(),
+           nvme_sgl_nvm_mode() == NVME_SGLS_NVM_SUPPORTED ?
+               "SGLs supported, no alignment/granularity requirement" :
+           nvme_sgl_nvm_mode() == NVME_SGLS_NVM_DWORD_ALIGNED ?
+               "SGLs supported, dword alignment/granularity requirement" :
+           nvme_sgl_nvm_mode() == NVME_SGLS_NVM_NONE ?
+               "SGLs not supported" : "reserved");
+    printf("    Keyed   : %u (%s)\n",
+           (g_nvme.sgls & NVME_SGLS_KEYED_SGL) ? 1u : 0u,
+           (g_nvme.sgls & NVME_SGLS_KEYED_SGL) ?
+               "Keyed SGL Data Block supported" : "not supported");
+    printf("    BitBucket: %u (%s)\n",
+           (g_nvme.sgls & NVME_SGLS_BITBUCKET) ? 1u : 0u,
+           (g_nvme.sgls & NVME_SGLS_BITBUCKET) ?
+               "SGL Bit Bucket supported" : "SGL Bit Bucket not supported");
+    printf("    Other   : meta-byte-aligned=%u sgl-len-larger=%u mptr-sgl-qword=%u "
+           "addr-offset=%u transport-db=%u\n",
+           (g_nvme.sgls & NVME_SGLS_METADATA_BYTE_ALIGNED) ? 1u : 0u,
+           (g_nvme.sgls & NVME_SGLS_SGL_LEN_LARGER) ? 1u : 0u,
+           (g_nvme.sgls & NVME_SGLS_MPTR_SGL_QWORD) ? 1u : 0u,
+           (g_nvme.sgls & NVME_SGLS_ADDR_OFFSET) ? 1u : 0u,
+           (g_nvme.sgls & NVME_SGLS_TRANSPORT_DB) ? 1u : 0u);
     print_bit_list("ONCS", g_nvme.oncs, oncs_names, 8);
     if (g_nvme.oncs & 0xff00u) {
         printf("  %-10s  0x%04x\n", "ONCS hi", g_nvme.oncs & 0xff00u);

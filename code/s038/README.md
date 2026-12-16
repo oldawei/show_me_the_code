@@ -134,9 +134,17 @@ CLI 中可随时用 `format 4096` / `format 512` 切换当前命名空间的 LBA
 
 SGL 支持说明（I/O 队列）：
 
-- 控制器在 Identify Controller 的 SGLS 字段 bit0 声明支持 NVM 命令集的 SGL
-  （QEMU 9.2.4 的值为 `0x00080001`）；驱动缓存为 `g_nvme.sgls`，`id-ctrl`/`caps`
-  中会打印；
+- 控制器在 Identify Controller 的 SGLS 字段声明 SGL 能力（QEMU 9.2.4 的值为
+  `0x00080001`）：bits1:0 = NVM 命令集 SGL 档位（00b 不支持 / 01b 支持且无对齐
+  要求 / 10b 支持且要求 dword 对齐 / 11b 保留），bit2 = Keyed SGL Data Block
+  描述符，bit16 = SGL Bit Bucket 描述符，bit17 = 字节对齐元数据缓冲，bit18 = SGL
+  长度可大于传输数据量，bit19 = MPTR 指向单 qword 对齐描述符的 SGL 段，bit20 =
+  SGL 描述符 Address 字段可带偏移，bit21 = Transport SGL Data Block 描述符；驱动
+  缓存为 `g_nvme.sgls`，提供 `nvme_sgl_supported()` / `nvme_sgl_nvm_mode()` /
+  `nvme_sgl_keyed_supported()` / `nvme_sgl_bitbucket_supported()` 查询，并在
+  `caps`、`id-ctrl` 和 `sgl` 命令中输出各字段及 Bit Bucket 支持情况（QEMU 9.2.4
+  中 `0x00080001` = bits1:0 `01b` + bit19 `MPTR SGL`，bit16=0 即 Bit Bucket 不支持：
+  `BitBucket: 0` / `bitbucket=0`）；
 - I/O 数据路径（`nvme_read`/`nvme_write`/`nvme_io_passthrough`）通过
   `nvme_fill_io_data()` 选择 PRP 或 SGL：SGL 模式下 SQE byte1 的 PSDT（bits 7:6）
   置为 01b，16 字节 SGL1 描述符与 prp1/prp2 字段重叠（描述符格式：addr 8B、len 4B、

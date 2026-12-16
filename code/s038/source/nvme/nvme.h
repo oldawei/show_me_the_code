@@ -118,8 +118,34 @@ struct nvme_dsm_range {
 #define NVME_SGL_TYPE_SHIFT         4
 #define NVME_SGL_TYPE_CODE(t)       ((u8)((t) << NVME_SGL_TYPE_SHIFT))
 
-/* Identify Controller SGLS: bit0 SGL supported for NVM command set */
-#define NVME_SGLS_SGL_SUPPORTED     (1u << 0)
+/*
+ * Identify Controller SGLS (SGL Support) field, NVMe 1.4 figure SGLS:
+ *   bits 1:0   NVM command set SGL support:
+ *                00b = SGLs not supported
+ *                01b = SGLs supported, no alignment/granularity requirement
+ *                10b = SGLs supported, dword alignment/granularity requirement
+ *                11b = reserved
+ *   bit 2      Keyed SGL Data Block descriptor supported
+ *   bits 15:3  reserved
+ *   bit 16     SGL Bit Bucket descriptor supported
+ *   bit 17     byte aligned contiguous physical metadata buffer supported
+ *   bit 18     SGL length larger than the data to transfer supported
+ *   bit 19     MPTR with an SGL segment holding one qword-aligned descriptor
+ *   bit 20     Address field offset in SGL Data Block/Segment descriptors
+ *   bit 21     Transport SGL Data Block descriptor supported
+ *   bits 31:22 reserved
+ */
+#define NVME_SGLS_NVM_MASK              (3u << 0)
+#define NVME_SGLS_NVM_NONE              0u
+#define NVME_SGLS_NVM_SUPPORTED         1u
+#define NVME_SGLS_NVM_DWORD_ALIGNED     2u
+#define NVME_SGLS_KEYED_SGL             (1u << 2)
+#define NVME_SGLS_BITBUCKET             (1u << 16)
+#define NVME_SGLS_METADATA_BYTE_ALIGNED (1u << 17)
+#define NVME_SGLS_SGL_LEN_LARGER        (1u << 18)
+#define NVME_SGLS_MPTR_SGL_QWORD        (1u << 19)
+#define NVME_SGLS_ADDR_OFFSET           (1u << 20)
+#define NVME_SGLS_TRANSPORT_DB          (1u << 21)
 
 /* Driver SGL modes for the I/O queue */
 enum nvme_sgl_mode {
@@ -426,8 +452,17 @@ void nvme_show_caps(void);
 
 /* SGL support for the I/O queue */
 
-/* Non-zero when Identify SGLS bit0 advertises SGL support for the NVM set. */
+/* Non-zero when SGLS bits1:0 advertise NVM command set SGL support (01b/10b). */
 int  nvme_sgl_supported(void);
+
+/* SGLS bits1:0 raw value (0..3): 0 none, 1 no alignment req, 2 dword aligned */
+u32  nvme_sgl_nvm_mode(void);
+
+/* Non-zero when Identify SGLS bit16 advertises SGL Bit Bucket descriptors. */
+int  nvme_sgl_bitbucket_supported(void);
+
+/* Non-zero when Identify SGLS bit2 advertises Keyed SGL Data Block descriptors. */
+int  nvme_sgl_keyed_supported(void);
 
 /*
  * Select the data-pointer mode used by I/O commands.

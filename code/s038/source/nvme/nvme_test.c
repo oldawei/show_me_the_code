@@ -255,6 +255,9 @@ static int test_sgl(void)
                g_nvme.sgls);
         return 0;
     }
+    printf("nvme-selftest: sgl support: keyed=%d bitbucket=%d (sgls=0x%08x)\n",
+           nvme_sgl_keyed_supported(), nvme_sgl_bitbucket_supported(),
+           g_nvme.sgls);
 
     /* --- single Data Block descriptor in SQE SGL1 (8 KiB = 2 pages) --- */
     {

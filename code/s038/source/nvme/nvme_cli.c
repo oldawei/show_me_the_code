@@ -112,8 +112,16 @@ static int nvme_cmd_id_ctrl(int argc, char **argv)
     printf("awun    : %u\n", id->awun);
     printf("awupf   : %u\n", id->awupf);
     printf("nvscc   : %u\n", id->nvscc);
-    printf("sgls    : 0x%08x (%s)\n", id->sgls,
-           (id->sgls & NVME_SGLS_SGL_SUPPORTED) ? "SGL supported" : "SGL not supported");
+    printf("sgls    : 0x%08x (nvm=%02ub keyed=%u bitbucket=%u mptr_sgl=%u "
+           "sgl_len_larger=%u addr_offset=%u transport=%u)\n",
+           id->sgls,
+           id->sgls & NVME_SGLS_NVM_MASK,
+           (id->sgls & NVME_SGLS_KEYED_SGL) ? 1u : 0u,
+           (id->sgls & NVME_SGLS_BITBUCKET) ? 1u : 0u,
+           (id->sgls & NVME_SGLS_MPTR_SGL_QWORD) ? 1u : 0u,
+           (id->sgls & NVME_SGLS_SGL_LEN_LARGER) ? 1u : 0u,
+           (id->sgls & NVME_SGLS_ADDR_OFFSET) ? 1u : 0u,
+           (id->sgls & NVME_SGLS_TRANSPORT_DB) ? 1u : 0u);
     return 0;
 }
 
@@ -795,9 +803,12 @@ static int nvme_cmd_format(int argc, char **argv)
 static int nvme_cmd_sgl(int argc, char **argv)
 {
     if (argc < 2) {
-        printf("sgl mode: %s (supported=%d)\n",
+        printf("sgl mode: %s (supported=%d nvm=%02ub keyed=%d bitbucket=%d)\n",
                nvme_sgl_mode_str(nvme_get_sgl_mode()),
-               nvme_sgl_supported());
+               nvme_sgl_supported(),
+               nvme_sgl_nvm_mode(),
+               nvme_sgl_keyed_supported(),
+               nvme_sgl_bitbucket_supported());
         printf("usage: sgl <off|single|segment>\n");
         return 0;
     }
