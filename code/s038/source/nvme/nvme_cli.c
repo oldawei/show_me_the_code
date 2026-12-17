@@ -105,9 +105,28 @@ static int nvme_cmd_id_ctrl(int argc, char **argv)
            id->cqes & 0xf, id->cqes >> 4);
     printf("maxcmd  : %u\n", id->maxcmd);
     printf("nn      : %u\n", id->nn);
-    printf("oncs    : 0x%04x\n", id->oncs);
-    printf("fuses   : 0x%04x\n", id->fuses);
-    printf("fna     : 0x%02x\n", id->fna);
+    printf("oncs    : 0x%04x (compare=%u wr_uncor=%u dsm=%u write_zeroes=%u "
+           "save_select=%u reservations=%u timestamp=%u verify=%u)\n",
+           id->oncs,
+           (id->oncs & NVME_ONCS_COMPARE) ? 1u : 0u,
+           (id->oncs & NVME_ONCS_WRITE_UNCOR) ? 1u : 0u,
+           (id->oncs & NVME_ONCS_DSM) ? 1u : 0u,
+           (id->oncs & NVME_ONCS_WRITE_ZEROES) ? 1u : 0u,
+           (id->oncs & NVME_ONCS_SAVE_SELECT) ? 1u : 0u,
+           (id->oncs & NVME_ONCS_RESERVATIONS) ? 1u : 0u,
+           (id->oncs & NVME_ONCS_TIMESTAMP) ? 1u : 0u,
+           (id->oncs & NVME_ONCS_VERIFY) ? 1u : 0u);
+    if (id->oncs & NVME_ONCS_RESERVED_MASK) {
+        printf("          reserved bits: 0x%04x\n",
+               id->oncs & NVME_ONCS_RESERVED_MASK);
+    }
+    printf("fuses   : 0x%04x (compare_write=%u)\n", id->fuses,
+           (id->fuses & NVME_FUSES_COMPARE_WRITE) ? 1u : 0u);
+    printf("fna     : 0x%02x (format_all_ns=%u secure_erase_all_ns=%u "
+           "crypto_erase=%u)\n", id->fna,
+           (id->fna & NVME_FNA_FORMAT_ALL_NS) ? 1u : 0u,
+           (id->fna & NVME_FNA_SECURE_ERASE_ALL_NS) ? 1u : 0u,
+           (id->fna & NVME_FNA_CRYPTO_ERASE) ? 1u : 0u);
     printf("vwc     : 0x%02x\n", id->vwc);
     printf("awun    : %u\n", id->awun);
     printf("awupf   : %u\n", id->awupf);
@@ -335,8 +354,8 @@ static int nvme_cmd_get_log(int argc, char **argv)
         printf("get-log: invalid argument\n");
         return -1;
     }
-    if (numd > 255) {
-        numd = 255;
+    if (numd > 1023) {
+        numd = 1023;    /* gs_log_buf is 4096 bytes */
     }
     memset(gs_log_buf, 0, sizeof(gs_log_buf));
     int rc = nvme_get_log_page((u32)nsid, (u32)log_id, (u32)numd, gs_log_buf);
@@ -376,25 +395,28 @@ static int nvme_cmd_smart_log(int argc, char **argv)
                rc, g_nvme.last_status, nvme_status_str(g_nvme.last_status));
         return -1;
     }
+    /* SMART / Health Information log layout per NVMe 1.4c Figure 198 */
     struct {
-        u8 critical_warning;
-        u16 temperature;
-        u8 avail_spare;
-        u8 avail_spare_thresh;
-        u8 percent_used;
-        u8 data_units_read[16];
-        u8 data_units_written[16];
-        u8 host_read_cmds[16];
-        u8 host_write_cmds[16];
-        u8 controller_busy_time[16];
-        u8 power_cycles[16];
-        u8 power_on_hours[16];
-        u8 unsafe_shutdowns[16];
-        u8 media_errors[16];
-        u8 num_err_log_entries[16];
-        u32 warning_temp_time;
-        u32 critical_comp_time;
-        u16 temp_sensor[8];
+        u8  critical_warning;           /* byte 0 */
+        u16 temperature;                /* bytes 2:1 */
+        u8  avail_spare;                /* byte 3 */
+        u8  avail_spare_thresh;         /* byte 4 */
+        u8  percent_used;               /* byte 5 */
+        u8  endur_group_crit_warn;      /* byte 6 */
+        u8  rsvd7[25];                  /* bytes 31:7 */
+        u8  data_units_read[16];        /* bytes 47:32 */
+        u8  data_units_written[16];     /* bytes 63:48 */
+        u8  host_read_cmds[16];         /* bytes 79:64 */
+        u8  host_write_cmds[16];        /* bytes 95:80 */
+        u8  controller_busy_time[16];   /* bytes 111:96 */
+        u8  power_cycles[16];           /* bytes 127:112 */
+        u8  power_on_hours[16];         /* bytes 143:128 */
+        u8  unsafe_shutdowns[16];       /* bytes 159:144 */
+        u8  media_errors[16];           /* bytes 175:160 */
+        u8  num_err_log_entries[16];    /* bytes 191:176 */
+        u32 warning_temp_time;          /* bytes 195:192 */
+        u32 critical_comp_time;         /* bytes 199:196 */
+        u16 temp_sensor[8];             /* bytes 215:200 */
     } __attribute__((packed)) *sl = (void *)gs_log_buf;
 
     printf("critical_warning        : 0x%02x\n", sl->critical_warning);
@@ -403,9 +425,10 @@ static int nvme_cmd_smart_log(int argc, char **argv)
     printf("avail_spare             : %u%%\n", sl->avail_spare);
     printf("spare_thresh            : %u%%\n", sl->avail_spare_thresh);
     printf("percent_used            : %u%%\n", sl->percent_used);
-    printf("data_units_read         : %llu\n",
+    printf("endur_group_crit_warn   : 0x%02x\n", sl->endur_group_crit_warn);
+    printf("data_units_read         : %llu (thousands of 512B units)\n",
            le128_to_u64(sl->data_units_read));
-    printf("data_units_written      : %llu\n",
+    printf("data_units_written      : %llu (thousands of 512B units)\n",
            le128_to_u64(sl->data_units_written));
     printf("host_read_commands      : %llu\n",
            le128_to_u64(sl->host_read_cmds));
@@ -452,30 +475,34 @@ static int nvme_cmd_error_log(int argc, char **argv)
                rc, g_nvme.last_status, nvme_status_str(g_nvme.last_status));
         return -1;
     }
+    /* Error Information Log Entry layout per NVMe 1.4c Figure 197 (64 bytes) */
     struct nvme_err_log {
-        u64 error_count;
-        u16 sqid;
-        u16 cid;
-        u16 status;
-        u16 param_error_location;
-        u64 lba;
-        u32 nsid;
-        u8 vs;
-        u8 trtype;
-        u8 rsvd;
-        u8 csi;
-        u8 vendor[24];
+        u64 error_count;            /* bytes 7:0 */
+        u16 sqid;                   /* bytes 9:8 */
+        u16 cid;                    /* bytes 11:10 */
+        u16 status;                 /* bytes 13:12 (status field + phase) */
+        u16 param_error_location;   /* bytes 15:14 */
+        u64 lba;                    /* bytes 23:16 */
+        u32 nsid;                   /* bytes 27:24 */
+        u8  vs;                     /* byte 28 */
+        u8  trtype;                 /* byte 29 */
+        u16 rsvd30;                 /* bytes 31:30 */
+        u64 csi;                    /* bytes 39:32 command specific info */
+        u16 tsi;                    /* bytes 41:40 transport specific info */
+        u8  rsvd[22];               /* bytes 63:42 */
     } __attribute__((packed));
     struct nvme_err_log *el = (void *)gs_log_buf;
-    printf("error_log_entries : %llu\n", (u64)el[0].error_count);
+    printf("latest_error_count : %llu\n", (u64)el[0].error_count);
     for (int i = 0; i < entries; ++i) {
-        if (el[i].status == 0 && el[i].error_count == 0 && i > 0) {
+        if ((el[i].status >> 1) == 0 && el[i].error_count == 0 && i > 0) {
             break;
         }
-        printf("entry %d: sqid %u cid %u status 0x%04x (%s) lba %llu nsid %u\n",
+        printf("entry %d: sqid %u cid %u status 0x%04x (%s) lba %llu nsid %u "
+               "param 0x%04x csi 0x%016llx\n",
                i, el[i].sqid, el[i].cid, el[i].status,
                nvme_status_str(el[i].status),
-               (u64)el[i].lba, el[i].nsid);
+               (u64)el[i].lba, el[i].nsid, el[i].param_error_location,
+               (u64)el[i].csi);
     }
     return 0;
 }
@@ -544,7 +571,7 @@ static int nvme_cmd_dsm(int argc, char **argv)
     }
     static struct nvme_dsm_range range __attribute__((aligned(4096)));
     range.context_attrs = 0;
-    range.nlb = (u32)(nlb - 1u);
+    range.nlb = (u32)nlb;       /* 1-based length per NVMe 1.4c */
     range.slba = lba;
     dsb();
     int rc = nvme_dataset_mgmt(1, &range, 1, (int)(ad != 0),
@@ -781,6 +808,14 @@ static int nvme_cmd_format(int argc, char **argv)
     if (ses > 2) {
         printf("format: invalid ses %llu\n", ses);
         return -1;
+    }
+    if (ses == 2 && !nvme_crypto_erase_supported()) {
+        printf("format: crypto erase (ses=2) not supported (fna=0x%02x)\n",
+               g_nvme.fna);
+        return -1;
+    }
+    if (ses && (g_nvme.fna & NVME_FNA_SECURE_ERASE_ALL_NS)) {
+        printf("format: note: secure erase applies to all namespaces (fna bit1)\n");
     }
     int lbaf = nvme_lbaf_for_size((u32)lbs);
     if (lbaf < 0) {

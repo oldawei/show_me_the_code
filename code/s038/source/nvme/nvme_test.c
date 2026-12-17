@@ -511,10 +511,10 @@ static int test_write_zeroes_dsm(void)
         /* deallocate blocks 0 and 2 via two ranges */
         static struct nvme_dsm_range ranges[2] __attribute__((aligned(4096)));
         ranges[0].context_attrs = 0;
-        ranges[0].nlb = 0;      /* 1 block */
+        ranges[0].nlb = 1;      /* 1-based: 1 logical block */
         ranges[0].slba = lba;
         ranges[1].context_attrs = 0;
-        ranges[1].nlb = 0;
+        ranges[1].nlb = 1;
         ranges[1].slba = lba + 2;
         dsb();
         if (nvme_dataset_mgmt(1, ranges, 2, 1, 0, 0, 0)) {

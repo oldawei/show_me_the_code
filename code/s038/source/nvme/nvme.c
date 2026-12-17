@@ -384,6 +384,11 @@ static int nvme_fill_io_data(u64 addr, u32 len, struct nvme_sqe *sqe)
         g_nvme.last_psdt = (u8)(sqe->flags & NVME_SQE_PSDT_MASK);
         return rc;
     }
+    /* PRP1 + a 512-entry PRP list page covers at most 513 pages */
+    u32 pages = (len == 0) ? 0 : (len + 4095u) / 4096u;
+    if (pages > 513u) {
+        return NVME_E_BAD_ARG;
+    }
     nvme_fill_prp(addr, len, sqe);
     g_nvme.last_psdt = (u8)(sqe->flags & NVME_SQE_PSDT_MASK);
     return NVME_OK;
@@ -487,14 +492,15 @@ static int nvme_create_io_queues(void)
     struct nvme_sqe sqe;
 
     /* Create I/O completion queue 1.
-     * IV=1 binds the I/O CQ to MSI-X vector 1 (vector 0 is the admin queue),
-     * so admin and I/O completions raise distinct interrupt numbers. */
+     * With MSI-X, IV=1 binds the I/O CQ to MSI-X vector 1 (vector 0 is the
+     * admin queue). Without MSI-X (pin/MSI path), IV must be 0. */
     memset(&sqe, 0, sizeof(sqe));
     sqe.opcode = NVME_ADM_CREATE_CQ;
     sqe.prp1 = (u64)(u32)gs_iocq_mem;
     sqe.cdw10 = ((u32)(NVME_IO_QUEUE_DEPTH - 1) << 16) | 1u;
-    /* PC=1, IEN=1, IV=1 */
-    sqe.cdw11 = (1u << 0) | (1u << 1) | (1u << 16);
+    /* PC=1, IEN=1, IV=(use_msix ? 1 : 0) */
+    u32 iv = g_nvme.use_msix ? 1u : 0u;
+    sqe.cdw11 = (1u << 0) | (1u << 1) | (iv << 16);
     int rc = nvme_admin_submit(&sqe, NULL);
     if (rc) {
         printf("nvme: create io cq failed: %d (status 0x%04x)\n",
@@ -541,6 +547,7 @@ static void nvme_cache_ctrl(const struct nvme_id_ctrl *id)
     g_nvme.sqes = id->sqes;
     g_nvme.cqes = id->cqes;
     g_nvme.oncs = id->oncs;
+    g_nvme.fuses = id->fuses;
     g_nvme.vwc = id->vwc;
     g_nvme.awun = id->awun;
     g_nvme.awupf = id->awupf;
@@ -695,6 +702,26 @@ int nvme_init(void)
     printf("nvme: cap 0x%08x%08x vs 0x%08x dstrd %u\n",
            g_nvme.cap_hi, g_nvme.cap_lo, g_nvme.vs, dstrd);
 
+    /* Validate controller capabilities (NVMe 1.4c CAP) */
+    u32 mpsmin = (g_nvme.cap_hi >> 16) & 0xfu;
+    if (mpsmin != 0) {
+        printf("nvme: CAP.MPSMIN=%u (page %u bytes) unsupported, "
+               "driver uses 4 KiB pages\n", mpsmin, 4096u << mpsmin);
+        return NVME_E_ERROR;
+    }
+    u32 mqes = g_nvme.cap_lo & 0xffffu;
+    if (mqes + 1u < NVME_QUEUE_DEPTH || mqes + 1u < NVME_IO_QUEUE_DEPTH) {
+        printf("nvme: CAP.MQES=%u too small (need %u entries)\n",
+               mqes + 1u, NVME_QUEUE_DEPTH);
+        return NVME_E_ERROR;
+    }
+    /* CAP.CSS bit 37 = NVM command set supported */
+    if (!(g_nvme.cap_hi & (1u << 5))) {
+        printf("nvme: CAP.CSS=0x%02x does not advertise the NVM command set\n",
+               (g_nvme.cap_hi >> 5) & 0xffu);
+        return NVME_E_ERROR;
+    }
+
     /* program admin queue attributes and base addresses */
     u32 aqa = ((u32)(NVME_QUEUE_DEPTH - 1) << 16) |
               (u32)(NVME_QUEUE_DEPTH - 1);
@@ -713,10 +740,16 @@ int nvme_init(void)
     if (rc) {
         return rc;
     }
+    if (NVME_MMIO32(NVME_REG_CSTS) & NVME_CSTS_CFS) {
+        printf("nvme: controller fatal status (CSTS.CFS) after enable\n");
+        return NVME_E_ERROR;
+    }
 
-    /* unmask all interrupts (INTMS = 0) */
-    NVME_MMIO32(NVME_REG_INTMS) = 0;
-    dsb();
+    /*
+     * Do not touch INTMS/INTMC here: NVMe 1.4c section 3.1.3/3.1.4 forbids
+     * host accesses to these registers when MSI-X is enabled (undefined).
+     * Interrupt masks are controlled through the MSI-X table instead.
+     */
 
     /* use a dedicated local buffer for identify, queues are already zeroed */
     static struct nvme_id_ctrl id_ctrl_buf __attribute__((aligned(4096)));
@@ -822,6 +855,9 @@ int nvme_get_log_page(u32 nsid, u32 log_id, u32 numd, void *buf)
     if (buf == NULL || ((u32)buf & 0xfff) != 0) {
         return NVME_E_BAD_ARG;
     }
+    if (!(g_nvme.lpa & NVME_LPA_EXTENDED_DATA) && numd > 0xfffu) {
+        return NVME_E_BAD_ARG;  /* NUMDL bits 27:16 only without extended data */
+    }
     struct nvme_sqe sqe;
     memset(&sqe, 0, sizeof(sqe));
     sqe.opcode = NVME_ADM_GET_LOG_PAGE;
@@ -834,6 +870,12 @@ int nvme_get_log_page(u32 nsid, u32 log_id, u32 numd, void *buf)
 
 int nvme_get_features(u32 fid, u32 sel, u32 *out)
 {
+    if (sel > 3) {
+        return NVME_E_BAD_ARG;      /* NVMe 1.4c: 100b..111b reserved */
+    }
+    if (sel != 0 && !(g_nvme.oncs & NVME_ONCS_SAVE_SELECT)) {
+        return NVME_E_BAD_ARG;      /* ONCS bit4 says non-zero SEL unsupported */
+    }
     struct nvme_sqe sqe;
     memset(&sqe, 0, sizeof(sqe));
     sqe.opcode = NVME_ADM_GET_FEATURES;
@@ -859,12 +901,30 @@ int nvme_set_features(u32 fid, u32 cdw11, u32 *out)
  */
 int nvme_format_nvm(u32 nsid, u32 lbaf, u32 mset, u32 pi, u32 ses)
 {
+    if (!(g_nvme.oacs & NVME_OACS_FORMAT_NVM)) {
+        return NVME_E_ERROR;        /* OACS bit1: Format NVM unsupported */
+    }
+    if (lbaf > g_nvme.nlbaf) {
+        return NVME_E_BAD_ARG;      /* invalid LBA format index */
+    }
+    if (mset > 1) {
+        return NVME_E_BAD_ARG;      /* MSET is a single bit (Figure 332) */
+    }
+    if (pi > 3) {
+        return NVME_E_BAD_ARG;      /* PI 4..7 reserved */
+    }
+    if (ses > 2) {
+        return NVME_E_BAD_ARG;      /* SES 3..7 reserved in NVMe 1.4c */
+    }
+    if (ses == 2 && !nvme_crypto_erase_supported()) {
+        return NVME_E_ERROR;        /* crypto erase needs FNA bit2 */
+    }
     struct nvme_sqe sqe;
     memset(&sqe, 0, sizeof(sqe));
     sqe.opcode = NVME_ADM_FORMAT_NVM;
     sqe.nsid = nsid;
     sqe.cdw10 = (lbaf & 0xfu) |
-                ((mset & 0x3u) << NVME_FMT_FLBAS_MSET_SHIFT) |
+                ((mset & 0x1u) << NVME_FMT_FLBAS_MSET_SHIFT) |
                 ((pi & 0x7u) << NVME_FMT_PI_SHIFT) |
                 ((ses & 0x7u) << NVME_FMT_SES_SHIFT);
     int rc = nvme_admin_submit(&sqe, NULL);
@@ -900,7 +960,8 @@ int nvme_admin_passthrough(const struct nvme_sqe *cmd, void *data,
 
 int nvme_read(u32 nsid, u64 lba, u32 nlb, void *buf)
 {
-    if (buf == NULL || nlb == 0 || ((u32)buf & 0xfff) != 0) {
+    if (buf == NULL || nlb == 0 || nlb > 0x10000u ||
+        ((u32)buf & 0xfff) != 0) {
         return NVME_E_BAD_ARG;
     }
     if (g_nvme.lba_size == 0) {
@@ -932,7 +993,8 @@ int nvme_read(u32 nsid, u64 lba, u32 nlb, void *buf)
 
 int nvme_write(u32 nsid, u64 lba, u32 nlb, const void *buf)
 {
-    if (buf == NULL || nlb == 0 || ((u32)buf & 0xfff) != 0) {
+    if (buf == NULL || nlb == 0 || nlb > 0x10000u ||
+        ((u32)buf & 0xfff) != 0) {
         return NVME_E_BAD_ARG;
     }
     if (g_nvme.lba_size == 0) {
@@ -984,6 +1046,11 @@ int nvme_dsm_supported(void)
 int nvme_write_cache_present(void)
 {
     return (g_nvme.vwc & NVME_VWC_PRESENT) != 0;
+}
+
+int nvme_crypto_erase_supported(void)
+{
+    return (g_nvme.fna & NVME_FNA_CRYPTO_ERASE) != 0;
 }
 
 /*
@@ -1039,12 +1106,15 @@ int nvme_dataset_mgmt(u32 nsid, const struct nvme_dsm_range *ranges,
     }
     for (u32 i = 0; i < nranges; ++i) {
         u64 slba = ranges[i].slba;
-        u32 len = ranges[i].nlb + 1u;
+        u32 len = ranges[i].nlb;    /* 1-based length per NVMe 1.4c */
         if (len == 0 || slba + len > g_nvme.nsze) {
             return NVME_E_BAD_ARG;
         }
     }
     u32 bytes = nranges * sizeof(struct nvme_dsm_range);
+    if (!nvme_mdts_fits(bytes)) {
+        return NVME_E_BAD_ARG;
+    }
 
     struct nvme_sqe sqe;
     memset(&sqe, 0, sizeof(sqe));
@@ -1067,7 +1137,7 @@ int nvme_deallocate(u32 nsid, u64 lba, u32 nlb)
         return NVME_E_BAD_ARG;
     }
     range.context_attrs = 0;
-    range.nlb = nlb - 1u;
+    range.nlb = nlb;            /* 1-based length per NVMe 1.4c */
     range.slba = lba;
     dsb();
     return nvme_dataset_mgmt(nsid, &range, 1, 1, 0, 0, 0);
@@ -1101,18 +1171,23 @@ const char *nvme_status_str(u16 status)
 {
     u8 sc = NVME_SC(status);
     u8 sct = NVME_SCT(status);
-    if (status == 0 || (status >> 1) == 0) {
-        return "SUCCESS";
+    if ((status >> 1) == 0) {
+        return "SUCCESS";       /* status field (bits 15:1) zero */
     }
     if (sct == 0) {
+        /* Generic Command Status (NVMe 1.4c Figures 128/129) */
         switch (sc) {
         case 0x00: return "SUCCESS";
         case 0x01: return "INVALID_OPCODE";
         case 0x02: return "INVALID_FIELD";
+        case 0x03: return "COMMAND_ID_CONFLICT";
         case 0x04: return "DATA_TRANSFER_ERROR";
         case 0x05: return "ABORTED_POWER_LOSS";
         case 0x06: return "INTERNAL_ERROR";
         case 0x07: return "ABORTED_BY_REQUEST";
+        case 0x08: return "ABORTED_SQ_DELETION";
+        case 0x09: return "ABORTED_FAILED_FUSED";
+        case 0x0a: return "ABORTED_MISSING_FUSED";
         case 0x0b: return "INVALID_NAMESPACE_OR_FORMAT";
         case 0x0c: return "COMMAND_SEQUENCE_ERROR";
         case 0x0d: return "INVALID_SGL_SEGMENT";
@@ -1122,19 +1197,120 @@ const char *nvme_status_str(u16 status)
         case 0x11: return "SGL_TYPE_INVALID";
         case 0x12: return "INVALID_USE_OF_CMB";
         case 0x13: return "PRP_OFFSET_INVALID";
+        case 0x14: return "ATOMIC_WRITE_UNIT_EXCEEDED";
+        case 0x15: return "OPERATION_DENIED";
+        case 0x16: return "SGL_OFFSET_INVALID";
+        case 0x18: return "HOST_ID_INCONSISTENT_FORMAT";
+        case 0x19: return "KEEP_ALIVE_TIMER_EXPIRED";
+        case 0x1a: return "KEEP_ALIVE_TIMEOUT_INVALID";
+        case 0x1b: return "ABORTED_PREEMPT_AND_ABORT";
+        case 0x1c: return "SANITIZE_FAILED";
+        case 0x1d: return "SANITIZE_IN_PROGRESS";
+        case 0x1e: return "SGL_DATA_BLOCK_GRANULARITY_INVALID";
+        case 0x1f: return "COMMAND_NOT_SUPPORTED_FOR_QUEUE_IN_CMB";
+        case 0x20: return "NAMESPACE_WRITE_PROTECTED";
+        case 0x21: return "COMMAND_INTERRUPTED";
+        case 0x22: return "TRANSIENT_TRANSPORT_ERROR";
         case 0x80: return "LBA_OUT_OF_RANGE";
         case 0x81: return "CAPACITY_EXCEEDED";
         case 0x82: return "NAMESPACE_NOT_READY";
-        default:   return "GENERIC_ERROR";
+        case 0x83: return "RESERVATION_CONFLICT";
+        case 0x84: return "FORMAT_IN_PROGRESS";
+        default:
+            if (sc >= 0xc0) {
+                return "VENDOR_SPECIFIC";
+            }
+            return "GENERIC_ERROR";
         }
     }
-    switch (sct) {
-    case 1: return "COMMAND_SPECIFIC";
-    case 2: return "MEDIA_ERROR";
-    case 3: return "PATH_ERROR";
-    case 7: return "VENDOR_SPECIFIC";
-    default: return "UNKNOWN_SCT";
+    if (sct == 1) {
+        /* Command Specific Status (Figures 130/131) */
+        switch (sc) {
+        case 0x00: return "COMPLETION_QUEUE_INVALID";
+        case 0x01: return "INVALID_QUEUE_IDENTIFIER";
+        case 0x02: return "INVALID_QUEUE_SIZE";
+        case 0x03: return "ABORT_LIMIT_EXCEEDED";
+        case 0x05: return "ASYNC_EVENT_LIMIT_EXCEEDED";
+        case 0x06: return "INVALID_FIRMWARE_SLOT";
+        case 0x07: return "INVALID_FIRMWARE_IMAGE";
+        case 0x08: return "INVALID_INTERRUPT_VECTOR";
+        case 0x09: return "INVALID_LOG_PAGE";
+        case 0x0a: return "INVALID_FORMAT";
+        case 0x0b: return "FW_ACTIVATION_REQUIRES_CONVENTIONAL_RESET";
+        case 0x0c: return "INVALID_QUEUE_DELETION";
+        case 0x0d: return "FEATURE_NOT_SAVEABLE";
+        case 0x0e: return "FEATURE_NOT_CHANGEABLE";
+        case 0x0f: return "FEATURE_NOT_NAMESPACE_SPECIFIC";
+        case 0x10: return "FW_ACTIVATION_REQUIRES_NVM_SUBSYSTEM_RESET";
+        case 0x11: return "FW_ACTIVATION_REQUIRES_CONTROLLER_RESET";
+        case 0x12: return "FW_ACTIVATION_REQUIRES_MAX_TIME_VIOLATION";
+        case 0x13: return "FW_ACTIVATION_PROHIBITED";
+        case 0x14: return "OVERLAPPING_RANGE";
+        case 0x15: return "NAMESPACE_INSUFFICIENT_CAPACITY";
+        case 0x16: return "NAMESPACE_IDENTIFIER_UNAVAILABLE";
+        case 0x18: return "NAMESPACE_ALREADY_ATTACHED";
+        case 0x19: return "NAMESPACE_IS_PRIVATE";
+        case 0x1a: return "NAMESPACE_NOT_ATTACHED";
+        case 0x1b: return "THIN_PROVISIONING_NOT_SUPPORTED";
+        case 0x1c: return "CONTROLLER_LIST_INVALID";
+        case 0x1d: return "DEVICE_SELF_TEST_IN_PROGRESS";
+        case 0x1e: return "BOOT_PARTITION_WRITE_PROHIBITED";
+        case 0x1f: return "INVALID_CONTROLLER_IDENTIFIER";
+        case 0x20: return "INVALID_SECONDARY_CONTROLLER_STATE";
+        case 0x21: return "INVALID_NUMBER_OF_CONTROLLER_RESOURCES";
+        case 0x22: return "INVALID_RESOURCE_IDENTIFIER";
+        case 0x23: return "SANITIZE_PROHIBITED_PMR_ENABLED";
+        case 0x24: return "ANA_GROUP_IDENTIFIER_INVALID";
+        case 0x25: return "ANA_ATTACH_FAILED";
+        case 0x80: return "CONFLICTING_ATTRIBUTES";
+        case 0x81: return "INVALID_PROTECTION_INFORMATION";
+        case 0x82: return "ATTEMPTED_WRITE_TO_READ_ONLY_RANGE";
+        default:
+            if (sc >= 0xc0) {
+                return "VENDOR_SPECIFIC";
+            }
+            return "COMMAND_SPECIFIC";
+        }
     }
+    if (sct == 2) {
+        /* Media and Data Integrity Errors (Figure 133) */
+        switch (sc) {
+        case 0x80: return "WRITE_FAULT";
+        case 0x81: return "UNRECOVERED_READ_ERROR";
+        case 0x82: return "END_TO_END_GUARD_CHECK_ERROR";
+        case 0x83: return "END_TO_END_APP_TAG_CHECK_ERROR";
+        case 0x84: return "END_TO_END_REF_TAG_CHECK_ERROR";
+        case 0x85: return "COMPARE_FAILURE";
+        case 0x86: return "ACCESS_DENIED";
+        case 0x87: return "DEALLOCATED_OR_UNWRITTEN_LB";
+        default:
+            if (sc >= 0xc0) {
+                return "VENDOR_SPECIFIC";
+            }
+            return "MEDIA_ERROR";
+        }
+    }
+    if (sct == 3) {
+        /* Path Related Status (Figure 134) */
+        switch (sc) {
+        case 0x00: return "INTERNAL_PATH_ERROR";
+        case 0x01: return "ASYMMETRIC_ACCESS_PERSISTENT_LOSS";
+        case 0x02: return "ASYMMETRIC_ACCESS_INACCESSIBLE";
+        case 0x03: return "ASYMMETRIC_ACCESS_TRANSITION";
+        case 0x60: return "CONTROLLER_PATHING_ERROR";
+        case 0x70: return "HOST_PATHING_ERROR";
+        case 0x71: return "COMMAND_ABORTED_BY_HOST";
+        default:
+            if (sc >= 0xc0) {
+                return "VENDOR_SPECIFIC";
+            }
+            return "PATH_ERROR";
+        }
+    }
+    if (sct == 7) {
+        return "VENDOR_SPECIFIC";
+    }
+    return "UNKNOWN_SCT";
 }
 
 const char *nvme_opcode_str(u8 opcode)

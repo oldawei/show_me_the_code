@@ -43,8 +43,12 @@
 #define NVME_CSTS_RDY           (1u << 0)
 #define NVME_CSTS_CFS           (1u << 1)
 #define NVME_CSTS_SHST_MASK     (3u << 2)
+#define NVME_CSTS_NSSRO         (1u << 4)
+#define NVME_CSTS_PP            (1u << 5)
 
-/* Admin queue commands */
+/*
+ * Admin command opcodes (NVMe 1.4c Figure 141 / Figure 142).
+ */
 #define NVME_ADM_DELETE_SQ      0x00
 #define NVME_ADM_CREATE_SQ      0x01
 #define NVME_ADM_GET_LOG_PAGE   0x02
@@ -55,16 +59,35 @@
 #define NVME_ADM_SET_FEATURES   0x09
 #define NVME_ADM_GET_FEATURES   0x0a
 #define NVME_ADM_ASYNC_EVENT    0x0c
+#define NVME_ADM_NS_MGMT        0x0d
 #define NVME_ADM_FW_COMMIT      0x10
 #define NVME_ADM_FW_DOWNLOAD    0x11
 #define NVME_ADM_DEV_SELF_TEST  0x14
-#define NVME_ADM_NS_MGMT        0x15
+#define NVME_ADM_NS_ATTACH      0x15
 #define NVME_ADM_KEEP_ALIVE     0x18
+#define NVME_ADM_DIRECTIVE_SEND 0x19
+#define NVME_ADM_DIRECTIVE_RECV 0x1a
+#define NVME_ADM_VIRT_MGMT      0x1c
+#define NVME_ADM_NVME_MI_SEND   0x1d
+#define NVME_ADM_NVME_MI_RECV   0x1e
+#define NVME_ADM_DBBUF_CONFIG   0x7c
 #define NVME_ADM_FORMAT_NVM     0x80
+#define NVME_ADM_SECURITY_SEND  0x81
+#define NVME_ADM_SECURITY_RECV  0x82
+#define NVME_ADM_SANITIZE       0x84
+#define NVME_ADM_GET_LBA_STATUS 0x86
 
-/* Format NVM CDW10: LBAF bits 3:0, MSET bits 5:4, PI bits 8:5, SES 11:9 */
+/*
+ * Format NVM CDW10 (NVMe 1.4c Figure 332):
+ *   bits 3:0  LBAF
+ *   bit 4     MSET (1 bit: 1 = metadata in extended LBA)
+ *   bits 7:5  PI   (0 = disabled, 1..3 = Type 1..3)
+ *   bit 8     PIL  (protection information location)
+ *   bits 11:9 SES  (0 = none, 1 = user data erase, 2 = crypto erase)
+ */
 #define NVME_FMT_FLBAS_MSET_SHIFT 4
 #define NVME_FMT_PI_SHIFT       5
+#define NVME_FMT_PIL_SHIFT      8
 #define NVME_FMT_SES_SHIFT      9
 
 /* NVM I/O commands */
@@ -74,7 +97,7 @@
 #define NVME_IO_WRITE_ZEROES    0x08
 #define NVME_IO_DATASET_MGMT    0x09
 
-/* Write Zeroes CDW12: NLB (0-based) bits 15:0, DEAC bits 26:25, FUA 30, LR 31 */
+/* Write Zeroes CDW12: NLB (0-based) bits 15:0, DEAC bit 25, FUA 30, LR 31 */
 #define NVME_WZ_NLB_MASK        (0xffffu << 0)
 #define NVME_WZ_DEAC_SHIFT      25
 #define NVME_WZ_FUA             (1u << 30)
@@ -85,14 +108,25 @@
 #define NVME_DSM_IDW            (1u << 1)
 #define NVME_DSM_AD             (1u << 2)
 
-/* Dataset Management range entry (16 bytes, in the data buffer) */
+/*
+ * Dataset Management range entry (16 bytes, in the data buffer; NVMe 1.4c
+ * Figure 370). Note: the length in logical blocks is a 1-based value
+ * (value 1 means one logical block), unlike NLB in Read/Write commands.
+ */
 struct nvme_dsm_range {
     u32 context_attrs;
-    u32 nlb;                /* 0-based length in logical blocks */
+    u32 nlb;                /* 1-based length in logical blocks */
     u64 slba;               /* starting LBA */
 } __attribute__((packed));
 
-/* ONCS feature bits (Identify Controller) */
+/*
+ * ONCS (Optional NVM Command Support, Identify Controller bytes 521:520):
+ *   bit0 Compare                 bit4 Save field/Select field non-zero
+ *   bit1 Write Uncorrectable     bit5 Reservations
+ *   bit2 Dataset Management      bit6 Timestamp
+ *   bit3 Write Zeroes            bit7 Verify
+ *   bits 15:8 reserved
+ */
 #define NVME_ONCS_COMPARE           (1u << 0)
 #define NVME_ONCS_WRITE_UNCOR       (1u << 1)
 #define NVME_ONCS_DSM               (1u << 2)
@@ -101,9 +135,44 @@ struct nvme_dsm_range {
 #define NVME_ONCS_RESERVATIONS      (1u << 5)
 #define NVME_ONCS_TIMESTAMP         (1u << 6)
 #define NVME_ONCS_VERIFY            (1u << 7)
+#define NVME_ONCS_RESERVED_MASK     0xff00u
 
-/* Identify Controller VWC bit0: volatile write cache present */
+/* FUSES (Fused Operation Support): bit0 Compare and Write fused operation */
+#define NVME_FUSES_COMPARE_WRITE    (1u << 0)
+
+/*
+ * FNA (Format NVM Attributes):
+ *   bit0 format (excluding secure erase) applies to all namespaces
+ *   bit1 secure erase applies to all namespaces
+ *   bit2 cryptographic erase supported as part of secure erase
+ *   bits 7:3 reserved
+ */
+#define NVME_FNA_FORMAT_ALL_NS      (1u << 0)
+#define NVME_FNA_SECURE_ERASE_ALL_NS (1u << 1)
+#define NVME_FNA_CRYPTO_ERASE       (1u << 2)
+
+/* OACS (Optional Admin Command Support) bits (NVMe 1.4c bytes 257:256) */
+#define NVME_OACS_SECURITY          (1u << 0)
+#define NVME_OACS_FORMAT_NVM        (1u << 1)
+#define NVME_OACS_FIRMWARE          (1u << 2)
+#define NVME_OACS_NS_MGMT           (1u << 3)
+#define NVME_OACS_SELF_TEST         (1u << 4)
+#define NVME_OACS_DIRECTIVES        (1u << 5)
+#define NVME_OACS_NVME_MI           (1u << 6)
+#define NVME_OACS_VIRT_MGMT         (1u << 7)
+#define NVME_OACS_DBBUF             (1u << 8)
+#define NVME_OACS_GET_LBA_STATUS    (1u << 9)
+
+/* LPA (Log Page Attributes) bits (NVMe 1.4c byte 261) */
+#define NVME_LPA_SMART_PER_NS       (1u << 0)
+#define NVME_LPA_EFFECTS_LOG        (1u << 1)
+#define NVME_LPA_EXTENDED_DATA      (1u << 2)
+#define NVME_LPA_TELEMETRY          (1u << 3)
+#define NVME_LPA_PERSISTENT_EVENT   (1u << 4)
+
+/* Identify Controller VWC byte 525 */
 #define NVME_VWC_PRESENT            (1u << 0)
+#define NVME_VWC_FLUSH_NSID_MASK    (3u << 1)
 
 /* SQE byte 1 (flags): PSDT bits 7:6 select PRP vs SGL data pointer */
 #define NVME_SQE_PSDT_MASK      (3u << 6)
@@ -154,17 +223,30 @@ enum nvme_sgl_mode {
     NVME_SGL_SEGMENT    = 2,    /* SQE SGL1 -> Last Segment with per-page DBs */
 };
 
-/* Identify CNS values */
-#define NVME_ID_CNS_NS          0x00
-#define NVME_ID_CNS_CTRL        0x01
-#define NVME_ID_CNS_NS_ACTIVE   0x02
-#define NVME_ID_CNS_ALL_NS      0x12
+/* Identify CNS values (NVMe 1.4c Figure 248) */
+#define NVME_ID_CNS_NS              0x00  /* Identify Namespace (NSID) */
+#define NVME_ID_CNS_CTRL            0x01  /* Identify Controller */
+#define NVME_ID_CNS_NS_ACTIVE       0x02  /* Active Namespace ID list */
+#define NVME_ID_CNS_NS_DESC         0x03  /* Namespace Identification Descriptor list */
+#define NVME_ID_CNS_NVMSET_LIST     0x04  /* NVM Set List */
+#define NVME_ID_CNS_ALLOC_NS        0x10  /* Allocated Namespace ID list */
+#define NVME_ID_CNS_ALLOC_NS_ID     0x11  /* Allocated Namespace structure */
+#define NVME_ID_CNS_CTRL_LIST_NS    0x12  /* Controller List (attached to NS) */
+#define NVME_ID_CNS_CTRL_LIST       0x13  /* Controller List (NVM subsystem) */
+#define NVME_ID_CNS_PRIMARY_CTRL    0x14  /* Primary Controller Capabilities */
+#define NVME_ID_CNS_SECONDARY_CTRL  0x15  /* Secondary Controller list */
+#define NVME_ID_CNS_NS_GRANULARITY  0x16  /* Namespace Granularity List */
+#define NVME_ID_CNS_UUID_LIST       0x17  /* UUID List */
 
 /* Features (FID) */
+#define NVME_FID_ARB            0x01
 #define NVME_FID_POWER_MGMT     0x02
 #define NVME_FID_TEMP_THRESH    0x04
+#define NVME_FID_ERR_RECOVERY   0x05
+#define NVME_FID_VOLATILE_WC    0x06
 #define NVME_FID_NUM_QUEUES     0x07
 #define NVME_FID_IRQ_COALESC    0x08
+#define NVME_FID_IRQ_VECTOR_CFG 0x09
 
 /* Queue depth: must fit in one 4 KiB page per queue allocation */
 #define NVME_QUEUE_DEPTH        16
@@ -184,10 +266,24 @@ enum nvme_err {
 /* Busy-wait timeout for command completion (2 seconds @ D_CLOCK_RATE) */
 #define NVME_TIMEOUT_TICKS  (2 * D_CLOCK_RATE)
 
-/* Completion DW3: bits 31:17 status field, bit 16 phase tag, status = DW3>>17 */
+/*
+ * Completion DW3 word (16-bit status word as stored in the CQE):
+ *   bit 0     Phase Tag (P)
+ *   bits 8:1  Status Code (SC)
+ *   bits 11:9 Status Code Type (SCT)
+ *   bits 13:12 Command Retry Delay (CRD)
+ *   bit 14    More (M)
+ *   bit 15    Do Not Retry (DNR)
+ * (DW3 bits 31:17 = Status Field; see NVMe 1.4c Figures 125/126.)
+ */
 #define NVME_STATUS_PHASE       (1u << 0)
-#define NVME_SCT(x)             ((((x) & 0x7e00u)) >> 9)
-#define NVME_SC(x)              ((((x) & 0x01feu)) >> 1)
+#define NVME_STATUS_DNR         (1u << 15)
+#define NVME_STATUS_M           (1u << 14)
+#define NVME_STATUS_CRD_MASK    (3u << 12)
+#define NVME_SCT_MASK           0x0e00u
+#define NVME_SC_MASK            0x01feu
+#define NVME_SCT(x)             ((((x) & NVME_SCT_MASK)) >> 9)
+#define NVME_SC(x)              ((((x) & NVME_SC_MASK)) >> 1)
 
 #define NVME_CQE_STATUS_PASS(p) (((p) & 1u))
 
@@ -348,6 +444,7 @@ struct nvme_dev {
     u8   sqes;
     u8   cqes;
     u16  oncs;
+    u16  fuses;
     u16  vwc;
     u16  awun;
     u16  awupf;
@@ -638,7 +735,7 @@ int  nvme_dataset_mgmt(u32 nsid, const struct nvme_dsm_range *ranges,
  */
 int  nvme_deallocate(u32 nsid, u64 lba, u32 nlb);
 
-/* Capability helpers for the above commands (from ONCS / VWC) */
+/* Capability helpers for the above commands (from ONCS / VWC / FNA) */
 
 /* Non-zero when Identify ONCS advertises the respective command. */
 int  nvme_write_zeroes_supported(void);
@@ -646,6 +743,9 @@ int  nvme_dsm_supported(void);
 
 /* Non-zero when Identify VWC bit0 reports a volatile write cache. */
 int  nvme_write_cache_present(void);
+
+/* Non-zero when FNA bit2 reports cryptographic erase support. */
+int  nvme_crypto_erase_supported(void);
 
 /*
  * Raw I/O command passthrough.

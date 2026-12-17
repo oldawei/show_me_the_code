@@ -183,7 +183,7 @@ NVMe 具体命令在 `source/nvme/nvme_cli.c` 中注册。支持命令名补全�
 | `write <lba> [nlb] [pattern]` | 写入逻辑块，数据为 pattern+i 的递增字节 |
 | `flush [nsid]` | Flush 命令 |
 | `write-zeroes <lba> [nlb] [deac]` | Write Zeroes（0x08）将指定范围清零，deac=1 时请求同时释放（DEAC）；需控制器 ONCS bit3 支持 |
-| `dsm <lba> <nlb> [idr] [idw] [ad]` | Dataset Management（0x09）：对指定范围下发 DSM 属性（默认 AD=1 即 deallocate）；需 ONCS bit2 支持 |
+| `dsm <lba> <nlb> [idr] [idw] [ad]` | Dataset Management（0x09）：对指定范围下发 DSM 属性（默认 AD=1 即 deallocate）；需 ONCS bit2 支持（范围项中 Length in logical blocks 按 NVMe 1.4c Figure 370 为 1-based） |
 | `sgl [off\|single\|segment]` | 查看或切换 I/O 队列数据指针模式：PRP 或 SGL（不支持 SGL 时提示失败） |
 | `format <lba_size> [ses]` | Format NVM 切换命名空间 LBA 格式（512/4096 等，需命名空间支持） |
 | `admin-passthru <op> [nsid] [cdw10..15] [data_len]` | 通用 Admin 命令 |
@@ -203,16 +203,17 @@ NVMe 具体命令在 `source/nvme/nvme_cli.c` 中注册。支持命令名补全�
    - PCI 设备 ID 和 ECAM 地址、BAR0 地址、MSI-X 是否使能及 IRQ base
    - VS 寄存器解码为 `主版本.次版本.修订`，如 `0x00010400` → `1.4.0`
 
-2. **CAP（Controller Capabilities，64 位）寄存器逐字段解码**
-   - `MQES`：最大队列深度
+2. **CAP（Controller Capabilities，64 位）寄存器逐字段解码（NVMe 1.4c Figure 69）**
+   - `MQES`：最大队列深度（0-based）
    - `CQR`：是否要求连续队列
    - `TO`：超时值（500ms 单位）
    - `DSTRD`：doorbell 步长（`4 << DSTRD` 字节）
    - `NSSRS`：是否支持 NVM Subsystem Reset
-   - `CSS`：支持的 Command Set（bit0 NVM、bit6 I/O CS specific、bit7 admin-only）
-   - `BPS`：Boot Partition Skip
-   - `MPSMIN` / `MPSMAX`：最小/最大内存页大小
-   - `PMRS` / `CMBS`：持久内存区和 CMB 大小
+   - `CSS`：bits44:37 Command Sets Supported（bit37 NVM command set，bits38:43 保留，
+     bit44 置 1 表示不支持任何 I/O Command Set / 仅 Admin）
+   - `BPS`：Boot Partition Skip（bit45）
+   - `MPSMIN`（bits51:48）/ `MPSMAX`（bits55:52）：最小/最大内存页大小
+   - `PMRS`（bit56）/ `CMBS`（bit57）：持久内存区 / Controller Memory Buffer 支持
 
 3. **CC（Controller Configuration）与 CSTS（Controller Status）寄存器**
    - CC：`EN`、`CSS`、`MPS`、`AMS`、`SHN`、`IOSQES`/`IOCQES`
@@ -223,23 +224,33 @@ NVMe 具体命令在 `source/nvme/nvme_cli.c` 中注册。支持命令名补全�
    - `MDTS`（最大传输大小，字节数 = `2^MDTS × (4096 << CAP.MPSMIN)`；`MDTS=0` 表示无限制）
    - `SQES`/`CQES`（队列项最小/最大字节数）
    - `NN`（命名空间数）、`MAXCMD`
-   - `VWC`：易失写缓存
-   - `AWUN`/`AWUPF`：原子写单元
-   - `ONCS`：NVM 命令集支持（Compare、Write Uncorrectable、Dataset Management、
-     Write Zeroes、Save/Select Nonzero Blocks、Reservations、Timestamp、Verify）
-   - `OACS`：Admin 命令集支持（Format NVM、Security、Firmware、Self-test、
-     Directive、NVMe-MI、Virtualization、Doorbell Buffer Config、Get LBA Status）
-   - `LPA`：Log Page Attributes（SMART per namespace、Commands Supported & Effects
-     log、Extended data、Telemetry、Persistent Event Log 等）
-   - `FNA`、`ELPE`、`FRMW`
+   - `VWC`：bit0 易失写缓存存在；bits2:1 表示 Flush 对 NSID=FFFFFFFFh 的行为
+     （10b 不支持、11b 支持）
+   - `AWUN`/`AWUPF`：原子写单元（0-based，实际 LBA 数 = 值 + 1）
+   - `ONCS`（可选 NVM 命令支持，NVMe 1.4c 字节 521:520）：bit0 Compare、bit1 Write
+     Uncorrectable、bit2 Dataset Management、bit3 Write Zeroes、bit4 Save 字段/Select
+     字段可非零、bit5 Reservations、bit6 Timestamp、bit7 Verify，bits15:8 保留
+     （若置位单独标为 `ONCS rsvd`）
+   - `FUSES`：bit0 Compare and Write 融合操作
+   - `FNA`（Format NVM Attributes）：bit0 format（不含 secure erase）作用于所有命名空间、
+     bit1 secure erase 作用于所有命名空间、bit2 支持 cryptographic erase
+   - `OACS`（字节 257:256）：bit0 Security Send/Receive、bit1 Format NVM、
+     bit2 Firmware Commit/Image Download、bit3 Namespace Management、
+     bit4 Device Self-test、bit5 Directives、bit6 NVMe-MI、bit7 Virtualization
+     Management、bit8 Doorbell Buffer Config、bit9 Get LBA Status（bits15:10 保留）
+   - `LPA`（字节 261）：bit0 SMART/Health per namespace、bit1 Commands Supported &
+     Effects log、bit2 Extended data、bit3 Telemetry、bit4 Persistent Event Log
+     （bits7:5 保留）
+   - `ELPE`、`FRMW`
 
 5. **当前命名空间几何参数**
    - `NSZE`/`NCAP`/`NUSE`、LBA 大小、当前 LBA Format 索引
 
 6. **控制器实际支持的命令列表**
-   - 读取 Commands Supported and Effects 日志页（LID 0x05，2048 字节），
+   - 读取 Commands Supported and Effects 日志页（LID 0x05，完整 4096 字节），
      逐条列出 Admin 命令和 I/O 命令的 opcode、名称，以及 `[LBCC]`（逻辑块内容
-     变更）和 `[NCC]`（命名空间能力变更）标志
+     变更）、`[NCC]`（命名空间能力变更）、`[NIC]`（命名空间清单变更）、
+     `[CCC]`（控制器能力变更）、`[CSE]`（提交/执行限制）标志
 
 ### 实测输出示例（QEMU 9.2.4 `-device nvme`）
 
@@ -250,15 +261,15 @@ VS       : 0x00010400 (1.4.0)
 CAP register: 0x004018200f0107ff
   MQES    : 2048 (max queue entries, 0-based=2047)
   CQR     : 1 (contiguous queues required)
-  TO      : 15 (timeout 8000 ms)
+  TO      : 15 (7500 ms, 500ms units)
   DSTRD   : 0 (doorbell stride 4 bytes)
   NSSRS   : 0 (not supported)
-  CSS     : 0xc1 (NVM + I/O CS specific + admin-only)
+  CSS     : 0xc1 (NVM, no I/O command set (admin only), reserved bits 0x40 set)
   BPS     : 0 (no boot partition skip)
   MPSMIN  : 0 (min page 4096 bytes)
   MPSMAX  : 4 (max page 65536 bytes)
   PMRS    : 0 (no PMR)
-  CMBS    : 0 (CMB size 0 * 4 MiB)
+  CMBS    : 0 (no CMB)
 CC register: 0x00460001
   EN      : 1 (enabled)
   CSS     : 0 (NVM command set)
@@ -277,12 +288,15 @@ Identify Controller capabilities:
   SQES/CQES : 0x66/0x44 (SQ min 64 max 64, CQ min 16 max 16 bytes)
   NN        : 256 namespaces
   MAXCMD    : 0
-  VWC       : 0x07 (volatile write cache present)
-  AWUN/AWUPF: 0/0 (atomic write unit)
-  ONCS      : 0x0000075d (Compare, Dataset Management, Write Zeroes, ...)
-  OACS      : 0x0000012a (Security Send/Recv, Firmware Commit, Directive Send/Recv, ...)
-  LPA       : 0x00000007 (SMART/Health per namespace, Commands Supported & Effects log, ...)
-  FNA       : 0x00  ELPE: 0  FRMW: 0x03
+  VWC       : 0x07 (volatile write cache present; Flush NSID FFFFFFFFh=supported)
+  AWUN/AWUPF: 0/0 (0-based atomic write unit, 1/1 LBAs)
+  ONCS      : 0x0000005d (Compare, Dataset Management, Write Zeroes, Save/Select field non-zero, Timestamp)
+  ONCS rsvd : 0x0700 (reserved bits set)
+  FUSES     : 0x0000  Compare+Write fused: not supported
+  FNA       : 0x00  format=per namespace, secure-erase=per namespace, crypto-erase=not supported
+  OACS      : 0x0000012a (Format NVM, Namespace Management, Directives, Doorbell Buffer Config)
+  LPA       : 0x00000007 (SMART/Health per namespace, Commands Supported & Effects log, Extended data for Get Log Page)
+  ELPE: 0  FRMW: 0x03 (slots=1, slot1_ro=1, no_reset=0)
 Namespace 1 capabilities:
   NSZE/NCAP/NUSE : 32768 / 32768 / 32768 blocks
   LBA size       : 512 bytes (lbaf 0, lbads 9, flbas 0x00, nlbaf 7)
@@ -406,7 +420,7 @@ nvme-cli 的 `nvme get-log`。
 | 参数 | 说明 | 默认值 |
 |---|---|---|
 | `log_id` | 日志页 ID（LID），0x00~0xFF | 必填 |
-| `numd` | 读取的 DWORD 数减 1（0-based）；实际字节数 = `(numd + 1) * 4`，最大 255（即 1024 字节） | 127（512 字节） |
+| `numd` | 读取的 DWORD 数减 1（0-based）；实际字节数 = `(numd + 1) * 4`，最大 1023（即 4096 字节，受 CLI 缓冲限制） | 127（512 字节） |
 | `nsid` | 命名空间 ID，控制器级日志填 `0xffffffff` | `0xffffffff` |
 
 **输出**：每行 16 字节的十六进制转储，行首为偏移；若命令失败打印
